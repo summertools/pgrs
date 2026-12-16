@@ -4,6 +4,7 @@
 //! behind a mutex so transactions and `last_insert_rowid()` behave as expected
 //! across consecutive editor executions.
 
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -12,8 +13,8 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 
 use crate::db::{
-    Cell, ColumnInfo, MAX_RESULT_BYTES, MAX_RESULT_ROWS, QueryError, QueryOutcome, QueryResult,
-    Schema, TableData, TableInfo, TableKind, bounded_text,
+    Cell, CellKind, ColumnInfo, MAX_RESULT_BYTES, MAX_RESULT_ROWS, QueryError, QueryOutcome,
+    QueryResult, Schema, TableData, TableInfo, TableKind, bounded_text,
 };
 use crate::sql::{compact_preview, quote_ident, to_hex};
 use crate::vault::{ConnectionConfig, expand_tilde};
@@ -44,18 +45,21 @@ fn open_connection(path: &Path) -> Result<(Connection, bool), String> {
 
     // Prefer read-write, but still let people inspect read-only files. Never
     // pass CREATE: a typo in the path must not silently create an empty DB.
-    let (conn, read_only) = match Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE) {
-        Ok(conn) => (conn, false),
-        Err(rw_err) => match Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
-            Ok(conn) => (conn, true),
-            Err(_) => {
-                return Err(format!(
-                    "Cannot open SQLite database {}: {rw_err}",
-                    path.display()
-                ));
+    let (conn, read_only) =
+        match Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE) {
+            Ok(conn) => (conn, false),
+            Err(rw_err) => {
+                match Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+                    Ok(conn) => (conn, true),
+                    Err(_) => {
+                        return Err(format!(
+                            "Cannot open SQLite database {}: {rw_err}",
+                            path.display()
+                        ));
+                    }
+                }
             }
-        },
-    };
+        };
     conn.busy_timeout(Duration::from_secs(5))
         .map_err(|e| format!("Cannot configure SQLite connection: {e}"))?;
     conn.set_prepared_statement_cache_capacity(64);
@@ -69,6 +73,60 @@ fn open_connection(path: &Path) -> Result<(Connection, bool), String> {
             }
         })?;
     Ok((conn, read_only))
+}
+
+/// Create a brand-new, empty SQLite database file for the confirmed
+/// "create new database" flow. The parent folder must already exist and the
+/// target must not exist: `create_new(true)` guarantees an existing file is
+/// never overwritten even if another process wins a race.
+pub fn create_database(path: &Path) -> Result<PathBuf, String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "Enter a folder for the new SQLite database.".to_string())?;
+    let parent_meta = std::fs::metadata(parent)
+        .map_err(|_| format!("Parent folder does not exist: {}", parent.display()))?;
+    if !parent_meta.is_dir() {
+        return Err(format!("Parent is not a folder: {}", parent.display()));
+    }
+    if path.exists() {
+        return Err(format!(
+            "A file already exists at {}; refusing to overwrite it.",
+            path.display()
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("Could not create SQLite database {}: {e}", path.display()))?;
+    drop(file);
+    // A zero-byte file is accepted by SQLite as an empty database, but run a
+    // VACUUM so the file immediately contains a valid SQLite header (and is
+    // rejected if anything about the path/permissions is wrong). Any failure
+    // removes the file we just created.
+    let init = (|| -> Result<(), String> {
+        let conn = Connection::open(path)
+            .map_err(|e| format!("Could not initialize SQLite database: {e}"))?;
+        conn.execute_batch("VACUUM;")
+            .map_err(|e| format!("Could not initialize SQLite database: {e}"))?;
+        Ok(())
+    })();
+    if let Err(e) = init {
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
 pub fn connect(cfg: &ConnectionConfig) -> Result<SqliteSession, String> {
@@ -95,7 +153,11 @@ pub fn test_connection(cfg: &ConnectionConfig) -> Result<String, String> {
     let version: String = conn
         .query_row("SELECT sqlite_version()", [], |r| r.get(0))
         .map_err(|e| format!("SQLite error: {e}"))?;
-    let mode = if session.read_only { "read-only" } else { "read-write" };
+    let mode = if session.read_only {
+        "read-only"
+    } else {
+        "read-write"
+    };
     Ok(format!(
         "Connected · SQLite {version} · {} ({mode})",
         session.path.display()
@@ -116,11 +178,7 @@ fn format_blob(bytes: &[u8]) -> String {
     if bytes.len() <= 64 {
         format!("X'{}'", to_hex(bytes))
     } else {
-        format!(
-            "0x{}… ({} bytes)",
-            to_hex(&bytes[..24]),
-            bytes.len()
-        )
+        format!("0x{}… ({} bytes)", to_hex(&bytes[..24]), bytes.len())
     }
 }
 
@@ -139,9 +197,9 @@ pub fn cell_from_value(v: ValueRef<'_>) -> Cell {
                 Cell::number(format!("{f}"))
             }
         }
-        ValueRef::Text(bytes) => Cell::text(bounded_text(
-            String::from_utf8_lossy(bytes).into_owned(),
-        )),
+        ValueRef::Text(bytes) => {
+            Cell::text(bounded_text(String::from_utf8_lossy(bytes).into_owned()))
+        }
         ValueRef::Blob(bytes) => Cell::blob(format_blob(bytes)),
     }
 }
@@ -205,8 +263,7 @@ fn execute_one(conn: &Connection, stmt: &str) -> Result<QueryResult, rusqlite::E
         })
     } else {
         let columns = columns_of(&prepared);
-        let (rows, truncated) =
-            read_rows(&mut prepared, MAX_RESULT_ROWS, MAX_RESULT_BYTES)?;
+        let (rows, truncated) = read_rows(&mut prepared, MAX_RESULT_ROWS, MAX_RESULT_BYTES)?;
         Ok(QueryResult {
             columns,
             rows,
@@ -217,7 +274,11 @@ fn execute_one(conn: &Connection, stmt: &str) -> Result<QueryResult, rusqlite::E
     }
 }
 
-fn execute_blocking(session: &SqliteSession, statements: &[String], started: Instant) -> QueryOutcome {
+fn execute_blocking(
+    session: &SqliteSession,
+    statements: &[String],
+    started: Instant,
+) -> QueryOutcome {
     let conn = match session.conn.lock() {
         Ok(c) => c,
         Err(_) => {
@@ -268,7 +329,9 @@ pub async fn execute_script(
     }
     let session = Arc::clone(session);
     let statements = statements.to_vec();
-    match tokio::task::spawn_blocking(move || execute_blocking(&session, &statements, started)).await {
+    match tokio::task::spawn_blocking(move || execute_blocking(&session, &statements, started))
+        .await
+    {
         Ok(outcome) => outcome,
         Err(e) => QueryOutcome {
             results: Vec::new(),
@@ -295,7 +358,9 @@ fn load_schema_blocking(session: &SqliteSession) -> Result<Schema, String> {
         )
         .map_err(|e| format_sqlite_error(&e))?;
     let entries: Vec<(String, String)> = stmt
-        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
         .map_err(|e| format_sqlite_error(&e))?
         .filter_map(|r| r.ok())
         .take(2000)
@@ -313,24 +378,24 @@ fn load_schema_blocking(session: &SqliteSession) -> Result<Schema, String> {
         // PRAGMA does not accept bound parameters for the table name; quoting
         // the identifier with doubled quotes keeps odd names safe.
         let pragma = format!("PRAGMA table_info({})", quote_ident(&name));
-        if let Ok(mut cstmt) = conn.prepare(&pragma) {
-            if let Ok(mut rows) = cstmt.query([]) {
-                while let Ok(Some(row)) = rows.next() {
-                    let col_name: String = row.get(1).unwrap_or_default();
-                    let decl: String = row.get(2).unwrap_or_default();
-                    let notnull: i64 = row.get(3).unwrap_or(0);
-                    let pk: i64 = row.get(5).unwrap_or(0);
-                    columns.push(ColumnInfo {
-                        name: col_name,
-                        data_type: if decl.trim().is_empty() {
-                            "ANY".to_string()
-                        } else {
-                            decl
-                        },
-                        nullable: notnull == 0 && pk == 0,
-                        primary_key: pk > 0,
-                    });
-                }
+        if let Ok(mut cstmt) = conn.prepare(&pragma)
+            && let Ok(mut rows) = cstmt.query([])
+        {
+            while let Ok(Some(row)) = rows.next() {
+                let col_name: String = row.get(1).unwrap_or_default();
+                let decl: String = row.get(2).unwrap_or_default();
+                let notnull: i64 = row.get(3).unwrap_or(0);
+                let pk: i64 = row.get(5).unwrap_or(0);
+                columns.push(ColumnInfo {
+                    name: col_name,
+                    data_type: if decl.trim().is_empty() {
+                        "ANY".to_string()
+                    } else {
+                        decl
+                    },
+                    nullable: notnull == 0 && pk == 0,
+                    primary_key: pk > 0,
+                });
             }
         }
         tables.push(TableInfo {
@@ -348,6 +413,93 @@ pub async fn load_schema(session: &Arc<SqliteSession>) -> Result<Schema, String>
     tokio::task::spawn_blocking(move || load_schema_blocking(&session))
         .await
         .map_err(|e| format!("SQLite schema task failed: {e}"))?
+}
+
+fn cell_to_pk_value(cell: &Cell, pk_name: &str) -> Result<rusqlite::types::Value, String> {
+    match cell.kind {
+        CellKind::Null => Ok(rusqlite::types::Value::Null),
+        CellKind::Text => Ok(rusqlite::types::Value::Text(cell.raw().to_string())),
+        CellKind::Number => {
+            let raw = cell.raw().trim();
+            if let Ok(i) = raw.parse::<i64>() {
+                Ok(rusqlite::types::Value::Integer(i))
+            } else if let Ok(f) = raw.parse::<f64>() {
+                Ok(rusqlite::types::Value::Real(f))
+            } else {
+                Err(format!(
+                    "Cannot bind numeric primary key \"{pk_name}\" for inline edit."
+                ))
+            }
+        }
+        CellKind::Blob => Err(format!(
+            "Primary key column \"{pk_name}\" holds a BLOB; inline editing is not supported for this row. Use SQL instead."
+        )),
+    }
+}
+
+/// Update one cell using bound parameters. The caller (db::Session::update_cell)
+/// has already validated that the table is editable and all primary-key cells
+/// are present. `?1` is the new value (NULL or text, coerced by SQLite column
+/// affinity), `?2..` are the original primary-key values.
+#[allow(clippy::too_many_arguments)]
+pub async fn update_cell(
+    session: &Arc<SqliteSession>,
+    table: &TableInfo,
+    pk_cols: &[&ColumnInfo],
+    row_columns: &[String],
+    row: &[Cell],
+    target_idx: usize,
+    new_value: Option<&str>,
+) -> Result<(), String> {
+    let target_column = row_columns
+        .get(target_idx)
+        .ok_or_else(|| "Column is missing from the current rows.".to_string())?;
+    let where_sql = pk_cols
+        .iter()
+        .enumerate()
+        .map(|(i, pk)| format!("{} = ?{}", quote_ident(&pk.name), i + 2))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let sql = format!(
+        "UPDATE {} SET {} = ?1 WHERE {where_sql}",
+        table.qualified(),
+        quote_ident(target_column)
+    );
+    let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(pk_cols.len() + 1);
+    params.push(match new_value {
+        None => rusqlite::types::Value::Null,
+        Some(value) => rusqlite::types::Value::Text(value.to_string()),
+    });
+    for pk in pk_cols {
+        let idx = row_columns
+            .iter()
+            .position(|c| c == &pk.name)
+            .ok_or_else(|| format!("Primary key column \"{}\" is missing.", pk.name))?;
+        let cell = row
+            .get(idx)
+            .ok_or_else(|| format!("Primary key column \"{}\" value is missing.", pk.name))?;
+        params.push(cell_to_pk_value(cell, &pk.name)?);
+    }
+    let session = Arc::clone(session);
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let conn = session
+            .conn
+            .lock()
+            .map_err(|_| "SQLite connection lock poisoned".to_string())?;
+        let mut stmt = conn.prepare(&sql).map_err(|e| format_sqlite_error(&e))?;
+        let changed = stmt
+            .execute(rusqlite::params_from_iter(params.iter()))
+            .map_err(|e| format_sqlite_error(&e))?;
+        match changed {
+            1 => Ok(()),
+            0 => Err("No row was updated — it may have been deleted or its primary key changed since this page loaded. Refresh and try again.".to_string()),
+            n => Err(format!(
+                "Refused to update: the statement matched {n} rows (expected 1). Refresh and try again."
+            )),
+        }
+    })
+    .await
+    .map_err(|e| format!("SQLite update task failed: {e}"))?
 }
 
 fn load_table_data_blocking(
@@ -445,7 +597,10 @@ mod tests {
         create_db(&path);
         let session = connect(&cfg_for(&path)).unwrap();
 
-        let out = run_blocking(&session, "SELECT id, name, score, bio FROM users ORDER BY id;");
+        let out = run_blocking(
+            &session,
+            "SELECT id, name, score, bio FROM users ORDER BY id;",
+        );
         assert!(out.error.is_none());
         assert_eq!(out.results.len(), 1);
         let r = &out.results[0];
@@ -506,7 +661,10 @@ mod tests {
         let bogus = dir.path().join("bogus.db");
         std::fs::write(&bogus, b"this is not a database file at all").unwrap();
         let err = connect(&cfg_for(&bogus)).unwrap_err();
-        assert!(err.contains("Not a valid SQLite database") || err.contains("SQLite"), "{err}");
+        assert!(
+            err.contains("Not a valid SQLite database") || err.contains("SQLite"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -554,6 +712,231 @@ mod tests {
         let r = &out.results[0];
         assert_eq!(r.rows.len(), MAX_RESULT_ROWS);
         assert!(r.truncated);
+    }
+
+    #[tokio::test]
+    async fn create_database_creates_a_valid_sqlite_file_and_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fresh.db");
+        let created = create_database(&path).unwrap();
+        assert_eq!(created, std::fs::canonicalize(&path).unwrap());
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            bytes.starts_with(b"SQLite format 3\0"),
+            "missing SQLite header"
+        );
+        assert!(bytes.len() >= 4096);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // A newly created DB opens and has an empty schema.
+        let cfg = cfg_for(&path);
+        let session = Arc::new(connect(&cfg).unwrap());
+        assert!(
+            crate::db::Session::Sqlite(session.clone())
+                .load_schema()
+                .await
+                .unwrap()
+                .tables
+                .is_empty()
+        );
+
+        // Refuses to overwrite an existing file, even an empty one.
+        let err = create_database(&path).unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let empty = dir.path().join("empty.db");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(
+            create_database(&empty)
+                .unwrap_err()
+                .contains("already exists")
+        );
+        assert_eq!(std::fs::read(&empty).unwrap(), b"");
+
+        // Missing parent directories are not created implicitly.
+        let nested = dir.path().join("missing").join("x.db");
+        let err = create_database(&nested).unwrap_err();
+        assert!(err.contains("Parent folder does not exist"), "{err}");
+        assert!(!nested.exists());
+    }
+
+    #[tokio::test]
+    async fn update_cell_updates_exactly_one_row_via_primary_key() {
+        use crate::db::TableKind;
+        use crate::vault::DbKind;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("edit.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT UNIQUE, qty INTEGER, note TEXT);
+                 INSERT INTO items VALUES (1, 'a', 10, NULL), (2, 'b', 20, 'hello'), (3, 'c', 30, 'world');
+                 CREATE TABLE pairs (a INTEGER, b TEXT, val TEXT, PRIMARY KEY (a, b));
+                 INSERT INTO pairs VALUES (1, 'x', 'one'), (1, 'y', 'two'), (2, 'x', 'three');
+                 CREATE TABLE nopk (v TEXT);
+                 INSERT INTO nopk VALUES ('z');
+                 CREATE VIEW item_view AS SELECT id, code FROM items;",
+            )
+            .unwrap();
+        }
+        let mut cfg = cfg_for(&path);
+        cfg.kind = DbKind::Sqlite;
+        let session = crate::db::Session::Sqlite(Arc::new(connect(&cfg).unwrap()));
+        let schema = session.load_schema().await.unwrap();
+        let items = schema.find(None, "items").unwrap();
+        assert_eq!(items.kind, TableKind::Table);
+        assert!(items.columns[0].primary_key);
+        assert!(!items.columns[1].primary_key);
+        assert!(items.columns[3].nullable);
+
+        let data = session
+            .load_table_data(items, None, Some(("id", false)), 100, 0)
+            .await
+            .unwrap();
+        assert_eq!(data.total_rows, Some(3));
+        let cols = data.columns.clone();
+        let row1 = data.rows[0].clone(); // id=1
+        let row2 = data.rows[1].clone(); // id=2
+
+        // Update a regular text cell with quote characters (bound parameter).
+        session
+            .update_cell(items, &cols, &row2, "note", Some("updated 'quote' ✓"))
+            .await
+            .unwrap();
+        // Set a nullable integer cell to NULL.
+        session
+            .update_cell(items, &cols, &row1, "qty", None)
+            .await
+            .unwrap();
+        // Change another row's primary key value through the normal path.
+        session
+            .update_cell(items, &cols, &row2, "code", Some("z"))
+            .await
+            .unwrap();
+
+        let conn = Connection::open(&path).unwrap();
+        let note2: String = conn
+            .query_row("SELECT note FROM items WHERE id = 2", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(note2, "updated 'quote' ✓");
+        let qty1: Option<i64> = conn
+            .query_row("SELECT qty FROM items WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert!(qty1.is_none());
+        let code2: String = conn
+            .query_row("SELECT code FROM items WHERE id = 2", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(code2, "z");
+        let code1: String = conn
+            .query_row("SELECT code FROM items WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(code1, "a", "other rows must be untouched");
+
+        // Editing the integer primary key to a new value works; old id disappears.
+        let row3 = data.rows[2].clone(); // id=3
+        session
+            .update_cell(items, &cols, &row3, "id", Some("30"))
+            .await
+            .unwrap();
+        let moved: i64 = conn
+            .query_row("SELECT id FROM items WHERE code = 'c'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(moved, 30);
+
+        // UNIQUE violation is reported cleanly and leaves data unchanged.
+        let err = session
+            .update_cell(items, &cols, &row2, "code", Some("a"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("UNIQUE"), "{err}");
+        let unchanged: String = conn
+            .query_row("SELECT code FROM items WHERE id = 2", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(unchanged, "z");
+
+        // Stale primary key (row no longer exists) affects zero rows -> error.
+        let mut stale = row2.clone();
+        stale[0] = Cell::number("999");
+        let err = session
+            .update_cell(items, &cols, &stale, "note", Some("ghost"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("No row was updated"), "{err}");
+
+        // NUL bytes are refused before touching SQLite.
+        let err = session
+            .update_cell(items, &cols, &row2, "note", Some("a\0b"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("NUL"), "{err}");
+
+        // Composite primary keys use all key columns in WHERE.
+        let pairs = schema.find(None, "pairs").unwrap();
+        let pdata = session
+            .load_table_data(pairs, None, None, 100, 0)
+            .await
+            .unwrap();
+        let prow = pdata.rows[1].clone(); // (1, 'y', 'two')
+        session
+            .update_cell(pairs, &pdata.columns, &prow, "val", Some("TWO"))
+            .await
+            .unwrap();
+        let val_y: String = conn
+            .query_row("SELECT val FROM pairs WHERE a = 1 AND b = 'y'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(val_y, "TWO");
+        let val_x: String = conn
+            .query_row("SELECT val FROM pairs WHERE a = 1 AND b = 'x'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(val_x, "one");
+        // Edit the text part of the composite key.
+        session
+            .update_cell(pairs, &pdata.columns, &prow, "b", Some("z"))
+            .await
+            .unwrap();
+        let moved: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pairs WHERE a = 1 AND b = 'z' AND val = 'TWO'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(moved, 1);
+
+        // Views, tables without primary keys and missing target rows are refused.
+        let view = schema.find(None, "item_view").unwrap();
+        let vdata = session
+            .load_table_data(view, None, None, 100, 0)
+            .await
+            .unwrap();
+        let err = session
+            .update_cell(view, &vdata.columns, &vdata.rows[0], "code", Some("x"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("Views are read-only"), "{err}");
+        let nopk = schema.find(None, "nopk").unwrap();
+        let ndata = session
+            .load_table_data(nopk, None, None, 100, 0)
+            .await
+            .unwrap();
+        let err = session
+            .update_cell(nopk, &ndata.columns, &ndata.rows[0], "v", Some("q"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("no primary key"), "{err}");
+        let err = session
+            .update_cell(items, &cols, &row2, "not_a_column", Some("x"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("not part of the table schema"), "{err}");
     }
 
     #[test]

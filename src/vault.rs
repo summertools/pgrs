@@ -350,11 +350,70 @@ impl Default for HistoryEntry {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+fn default_schema_max_chars() -> u32 {
+    12_000
+}
+
+fn default_timeout_seconds() -> u32 {
+    120
+}
+
+fn default_page_size() -> u32 {
+    100
+}
+
+/// Local AI assistant preferences. The assistant is **off by default**: no CLI
+/// is detected for use, prompted, or spawned until the user enables it in
+/// Settings (`Cmd+,` / `Ctrl+,` / `F9`).
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct AiSettings {
+    pub enabled: bool,
+    pub include_schema: bool,
+    pub include_sql: bool,
+    pub include_last_error: bool,
+    pub schema_max_chars: u32,
+    pub timeout_seconds: u32,
+    pub extra_instructions: String,
+    /// Optional per-tool executable overrides, keyed by tool key
+    /// (`opencode`, `claude`, `codex`). Empty means auto-detect on PATH.
+    pub tool_paths: std::collections::BTreeMap<String, String>,
+}
+
+impl Default for AiSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            include_schema: true,
+            include_sql: true,
+            include_last_error: true,
+            schema_max_chars: default_schema_max_chars(),
+            timeout_seconds: default_timeout_seconds(),
+            extra_instructions: String::new(),
+            tool_paths: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Settings {
     pub last_connection_id: Option<String>,
     pub preferred_ai_tool: Option<String>,
+    pub ai: AiSettings,
+    /// Rows fetched per page in the table data browser (50 / 100 / 200 / 500).
+    pub data_page_size: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            last_connection_id: None,
+            preferred_ai_tool: None,
+            ai: AiSettings::default(),
+            data_page_size: default_page_size(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -570,13 +629,8 @@ fn derive_key(
         return Err(VaultError::PasswordTooLong);
     }
     params.validate()?;
-    let argon_params = Params::new(
-        params.m_cost_kib,
-        params.t_cost,
-        params.p_cost,
-        Some(32),
-    )
-    .map_err(|_| VaultError::Kdf)?;
+    let argon_params = Params::new(params.m_cost_kib, params.t_cost, params.p_cost, Some(32))
+        .map_err(|_| VaultError::Kdf)?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon_params);
     let mut key = Zeroizing::new([0u8; 32]);
     argon
@@ -651,8 +705,7 @@ fn write_atomic(path: &Path, envelope: &VaultEnvelope) -> Result<(), VaultError>
     tmp.write_all(&bytes)?;
     tmp.write_all(b"\n")?;
     tmp.as_file().sync_all()?;
-    tmp.persist(path)
-        .map_err(|e| VaultError::Io(e.error))?;
+    tmp.persist(path).map_err(|e| VaultError::Io(e.error))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -675,7 +728,9 @@ fn read_envelope(path: &Path) -> Result<VaultEnvelope, VaultError> {
         Err(e) => return Err(VaultError::Io(e)),
     };
     if !meta.is_file() {
-        return Err(VaultError::Corrupt("vault path is not a regular file".into()));
+        return Err(VaultError::Corrupt(
+            "vault path is not a regular file".into(),
+        ));
     }
     if meta.len() > MAX_VAULT_FILE_BYTES {
         return Err(VaultError::TooLarge);
@@ -771,10 +826,7 @@ pub fn create_vault_with_params(
 }
 
 /// Decrypt and parse the vault at `path`.
-pub fn unlock_vault(
-    path: &Path,
-    password: &str,
-) -> Result<(VaultSession, VaultData), VaultError> {
+pub fn unlock_vault(path: &Path, password: &str) -> Result<(VaultSession, VaultData), VaultError> {
     if password.len() > MAX_PASSWORD_BYTES {
         return Err(VaultError::InvalidPasswordOrCorrupt);
     }
@@ -785,21 +837,17 @@ pub fn unlock_vault(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::metadata(path) {
-            if meta.permissions().mode() & 0o077 != 0 {
-                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-            }
+        if let Ok(meta) = fs::metadata(path)
+            && meta.permissions().mode() & 0o077 != 0
+        {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
         }
     }
     Ok(opened)
 }
 
 /// Re-encrypt with a fresh nonce and atomically replace the vault file.
-pub fn save_vault(
-    path: &Path,
-    session: &VaultSession,
-    data: &VaultData,
-) -> Result<(), VaultError> {
+pub fn save_vault(path: &Path, session: &VaultSession, data: &VaultData) -> Result<(), VaultError> {
     let envelope = encrypt_with_key(&session.key, &session.header, data)?;
     write_atomic(path, &envelope)
 }
@@ -819,10 +867,10 @@ pub fn expand_tilde(input: &str) -> PathBuf {
         if let Some(home) = dirs::home_dir() {
             return home;
         }
-    } else if let Some(rest) = trimmed.strip_prefix("~/") {
-        if let Some(home) = dirs::home_dir() {
-            return home.join(rest);
-        }
+    } else if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
     }
     PathBuf::from(trimmed)
 }
@@ -861,8 +909,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vault.pgv");
         let data = sample_data();
-        let session = create_vault_with_params(&path, "correct horse battery", &data, fast_params())
-            .unwrap();
+        let session =
+            create_vault_with_params(&path, "correct horse battery", &data, fast_params()).unwrap();
         assert!(path.exists());
 
         let (session2, loaded) = unlock_vault(&path, "correct horse battery").unwrap();
@@ -957,7 +1005,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vault.pgv");
         fs::write(&path, b"not json").unwrap();
-        assert!(matches!(unlock_vault(&path, "password123"), Err(VaultError::Corrupt(_))));
+        assert!(matches!(
+            unlock_vault(&path, "password123"),
+            Err(VaultError::Corrupt(_))
+        ));
 
         // Huge KDF cost in a crafted file is rejected before allocating memory.
         let env = VaultEnvelope {
@@ -974,7 +1025,10 @@ mod tests {
             ciphertext: B64.encode([0u8; 32]),
         };
         fs::write(&path, serde_json::to_vec(&env).unwrap()).unwrap();
-        assert!(matches!(unlock_vault(&path, "password123"), Err(VaultError::Corrupt(_))));
+        assert!(matches!(
+            unlock_vault(&path, "password123"),
+            Err(VaultError::Corrupt(_))
+        ));
     }
 
     #[test]

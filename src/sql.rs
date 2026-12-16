@@ -317,7 +317,9 @@ fn dollar_tag(bytes: &[u8], pos: usize) -> Option<(Vec<u8>, usize)> {
         return None;
     }
     i += 1;
-    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] >= 0x80) {
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] >= 0x80)
+    {
         i += 1;
     }
     if i < bytes.len() && bytes[i] == b'$' {
@@ -339,28 +341,209 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 // ---------------------------------------------------------------------------
 
 const KEYWORDS: &[&str] = &[
-    "ABORT", "ACTION", "ADD", "AFTER", "ALL", "ALTER", "ALWAYS", "ANALYZE", "AND", "ANY", "AS",
-    "ASC", "ATTACH", "AUTOINCREMENT", "BEFORE", "BEGIN", "BETWEEN", "BIGINT", "BLOB", "BOOLEAN",
-    "BOTH", "BY", "CALL", "CASCADE", "CASE", "CAST", "CHAR", "CHARACTER", "CHECK", "COLLATE",
-    "COLUMN", "COMMIT", "CONFLICT", "CONSTRAINT", "CREATE", "CROSS", "CURRENT", "CURRENT_DATE",
-    "CURRENT_TIME", "CURRENT_TIMESTAMP", "DATABASE", "DATE", "DECIMAL", "DEFAULT", "DEFERRABLE",
-    "DEFERRED", "DELETE", "DESC", "DETACH", "DISABLE", "DISTINCT", "DO", "DOUBLE", "DROP", "EACH",
-    "ELSE", "ENABLE", "END", "ESCAPE", "EXCEPT", "EXCLUDED", "EXISTS", "EXPLAIN", "FALSE", "FETCH",
-    "FILTER", "FIRST", "FLOAT", "FOLLOWING", "FOR", "FOREIGN", "FROM", "FULL", "FUNCTION",
-    "GENERATED", "GLOB", "GRANT", "GROUP", "GROUPS", "HAVING", "IF", "ILIKE", "IMMEDIATE", "IN",
-    "INDEX", "INDEXED", "INITIALLY", "INNER", "INSERT", "INSTEAD", "INT", "INTEGER", "INTERSECT",
-    "INTERVAL", "INTO", "IS", "ISNULL", "JOIN", "JSON", "JSONB", "KEY", "LANGUAGE", "LAST",
-    "LATERAL", "LEFT", "LEVEL", "LIKE", "LIMIT", "LOCK", "LOCKED", "MATERIALIZED", "MATCH",
-    "NATURAL", "NO", "NOT", "NOTHING", "NOTNULL", "NOWAIT", "NULL", "NULLS", "NUMERIC", "OF",
-    "OFFSET", "ON", "ONLY", "OR", "ORDER", "OTHERS", "OUTER", "OVER", "OWNER", "PARTITION",
-    "PLAN", "POLICY", "PRAGMA", "PRECEDING", "PRIMARY", "PROCEDURE", "QUERY", "RAISE", "RANGE",
-    "REAL", "RECURSIVE", "REFERENCES", "REFRESH", "REGEXP", "REINDEX", "RELEASE", "RENAME",
-    "REPLACE", "RESTRICT", "RETURNING", "RETURNS", "REVOKE", "RIGHT", "ROLE", "ROLLBACK", "ROW",
-    "ROWS", "SAVEPOINT", "SCHEMA", "SEARCH", "SECURITY", "SELECT", "SERIAL", "SET", "SHARE",
-    "SIMILAR", "SMALLINT", "SOME", "STORED", "STRICT", "TABLE", "TEMP", "TEMPORARY", "TEXT",
-    "THEN", "TIES", "TIMESTAMP", "TIMESTAMPTZ", "TO", "TRANSACTION", "TRIGGER", "TRUE",
-    "TRUNCATE", "UNBOUNDED", "UNION", "UNIQUE", "UPDATE", "USING", "VACUUM", "VALUES", "VARCHAR",
-    "VARYING", "VIEW", "VIRTUAL", "WHEN", "WHERE", "WINDOW", "WITH", "WITHOUT", "UUID", "ARRAY",
+    "ABORT",
+    "ACTION",
+    "ADD",
+    "AFTER",
+    "ALL",
+    "ALTER",
+    "ALWAYS",
+    "ANALYZE",
+    "AND",
+    "ANY",
+    "AS",
+    "ASC",
+    "ATTACH",
+    "AUTOINCREMENT",
+    "BEFORE",
+    "BEGIN",
+    "BETWEEN",
+    "BIGINT",
+    "BLOB",
+    "BOOLEAN",
+    "BOTH",
+    "BY",
+    "CALL",
+    "CASCADE",
+    "CASE",
+    "CAST",
+    "CHAR",
+    "CHARACTER",
+    "CHECK",
+    "COLLATE",
+    "COLUMN",
+    "COMMIT",
+    "CONFLICT",
+    "CONSTRAINT",
+    "CREATE",
+    "CROSS",
+    "CURRENT",
+    "CURRENT_DATE",
+    "CURRENT_TIME",
+    "CURRENT_TIMESTAMP",
+    "DATABASE",
+    "DATE",
+    "DECIMAL",
+    "DEFAULT",
+    "DEFERRABLE",
+    "DEFERRED",
+    "DELETE",
+    "DESC",
+    "DETACH",
+    "DISABLE",
+    "DISTINCT",
+    "DO",
+    "DOUBLE",
+    "DROP",
+    "EACH",
+    "ELSE",
+    "ENABLE",
+    "END",
+    "ESCAPE",
+    "EXCEPT",
+    "EXCLUDED",
+    "EXISTS",
+    "EXPLAIN",
+    "FALSE",
+    "FETCH",
+    "FILTER",
+    "FIRST",
+    "FLOAT",
+    "FOLLOWING",
+    "FOR",
+    "FOREIGN",
+    "FROM",
+    "FULL",
+    "FUNCTION",
+    "GENERATED",
+    "GLOB",
+    "GRANT",
+    "GROUP",
+    "GROUPS",
+    "HAVING",
+    "IF",
+    "ILIKE",
+    "IMMEDIATE",
+    "IN",
+    "INDEX",
+    "INDEXED",
+    "INITIALLY",
+    "INNER",
+    "INSERT",
+    "INSTEAD",
+    "INT",
+    "INTEGER",
+    "INTERSECT",
+    "INTERVAL",
+    "INTO",
+    "IS",
+    "ISNULL",
+    "JOIN",
+    "JSON",
+    "JSONB",
+    "KEY",
+    "LANGUAGE",
+    "LAST",
+    "LATERAL",
+    "LEFT",
+    "LEVEL",
+    "LIKE",
+    "LIMIT",
+    "LOCK",
+    "LOCKED",
+    "MATERIALIZED",
+    "MATCH",
+    "NATURAL",
+    "NO",
+    "NOT",
+    "NOTHING",
+    "NOTNULL",
+    "NOWAIT",
+    "NULL",
+    "NULLS",
+    "NUMERIC",
+    "OF",
+    "OFFSET",
+    "ON",
+    "ONLY",
+    "OR",
+    "ORDER",
+    "OTHERS",
+    "OUTER",
+    "OVER",
+    "OWNER",
+    "PARTITION",
+    "PLAN",
+    "POLICY",
+    "PRAGMA",
+    "PRECEDING",
+    "PRIMARY",
+    "PROCEDURE",
+    "QUERY",
+    "RAISE",
+    "RANGE",
+    "REAL",
+    "RECURSIVE",
+    "REFERENCES",
+    "REFRESH",
+    "REGEXP",
+    "REINDEX",
+    "RELEASE",
+    "RENAME",
+    "REPLACE",
+    "RESTRICT",
+    "RETURNING",
+    "RETURNS",
+    "REVOKE",
+    "RIGHT",
+    "ROLE",
+    "ROLLBACK",
+    "ROW",
+    "ROWS",
+    "SAVEPOINT",
+    "SCHEMA",
+    "SEARCH",
+    "SECURITY",
+    "SELECT",
+    "SERIAL",
+    "SET",
+    "SHARE",
+    "SIMILAR",
+    "SMALLINT",
+    "SOME",
+    "STORED",
+    "STRICT",
+    "TABLE",
+    "TEMP",
+    "TEMPORARY",
+    "TEXT",
+    "THEN",
+    "TIES",
+    "TIMESTAMP",
+    "TIMESTAMPTZ",
+    "TO",
+    "TRANSACTION",
+    "TRIGGER",
+    "TRUE",
+    "TRUNCATE",
+    "UNBOUNDED",
+    "UNION",
+    "UNIQUE",
+    "UPDATE",
+    "USING",
+    "VACUUM",
+    "VALUES",
+    "VARCHAR",
+    "VARYING",
+    "VIEW",
+    "VIRTUAL",
+    "WHEN",
+    "WHERE",
+    "WINDOW",
+    "WITH",
+    "WITHOUT",
+    "UUID",
+    "ARRAY",
 ];
 
 fn is_keyword(upper: &str) -> bool {
@@ -392,11 +575,12 @@ fn push_span(spans: &mut Vec<HighlightSpan>, start: usize, end: usize, kind: Tok
     if start >= end {
         return;
     }
-    if let Some(last) = spans.last_mut() {
-        if last.kind == kind && last.end == start {
-            last.end = end;
-            return;
-        }
+    if let Some(last) = spans.last_mut()
+        && last.kind == kind
+        && last.end == start
+    {
+        last.end = end;
+        return;
     }
     spans.push(HighlightSpan { start, end, kind });
 }
@@ -654,7 +838,12 @@ fn highlight_line(line: &str, state: &mut HlState) -> Vec<HighlightSpan> {
         if c.is_alphabetic() || c == '_' || !c.is_ascii() {
             let start = i;
             i += 1;
-            while i < n && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '$' || !chars[i].is_ascii()) {
+            while i < n
+                && (chars[i].is_alphanumeric()
+                    || chars[i] == '_'
+                    || chars[i] == '$'
+                    || !chars[i].is_ascii())
+            {
                 i += 1;
             }
             let word: String = chars[start..i].iter().collect();
@@ -679,9 +868,7 @@ fn highlight_line(line: &str, state: &mut HlState) -> Vec<HighlightSpan> {
             continue;
         }
         let start = i;
-        while i < n
-            && "+-*/%=<>!|&^~:@?#".contains(chars[i])
-        {
+        while i < n && "+-*/%=<>!|&^~:@?#".contains(chars[i]) {
             i += 1;
         }
         if i == start {
@@ -749,6 +936,24 @@ pub fn sql_text_literal(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
+/// Escape a string as a PostgreSQL escape-string literal (`E'...'`). This is
+/// safe regardless of the server's `standard_conforming_strings` setting:
+/// backslashes and single quotes are both doubled/escaped.
+pub fn pg_text_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 3);
+    out.push_str("E'");
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("''"),
+            '\0' => {}
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
 pub fn to_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -765,7 +970,10 @@ pub fn compact_preview(sql: &str, max_chars: usize) -> String {
     if collapsed.chars().count() <= max_chars {
         collapsed
     } else {
-        let mut out: String = collapsed.chars().take(max_chars.saturating_sub(1)).collect();
+        let mut out: String = collapsed
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
         out.push('…');
         out
     }
@@ -783,10 +991,12 @@ pub fn looks_like_sql(text: &str) -> bool {
     const STARTS: &[&str] = &[
         "SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP", "PRAGMA",
         "EXPLAIN", "BEGIN", "COMMIT", "ROLLBACK", "VACUUM", "ANALYZE", "REINDEX", "ATTACH",
-        "DETACH", "REPLACE", "TRUNCATE", "GRANT", "REVOKE", "SHOW", "SET", "VALUES", "TABLE",
-        "DO", "CALL",
+        "DETACH", "REPLACE", "TRUNCATE", "GRANT", "REVOKE", "SHOW", "SET", "VALUES", "TABLE", "DO",
+        "CALL",
     ];
-    STARTS.iter().any(|k| first == *k || first.starts_with(&format!("{k}(")))
+    STARTS
+        .iter()
+        .any(|k| first == *k || first.starts_with(&format!("{k}(")))
 }
 
 /// Strip a single trailing semicolon (and whitespace) from a SQL fragment.
@@ -870,10 +1080,17 @@ INSERT INTO t VALUES (5);
     #[test]
     fn identifier_and_literal_quoting() {
         assert_eq!(quote_ident("weird\"name"), "\"weird\"\"name\"");
-        assert_eq!(qualified_table(Some("public"), "users"), "\"public\".\"users\"");
+        assert_eq!(
+            qualified_table(Some("public"), "users"),
+            "\"public\".\"users\""
+        );
         assert_eq!(sql_text_literal("O'Reilly"), "'O''Reilly'");
+        assert_eq!(pg_text_literal(r"a\b'c"), r"E'a\\b''c'");
         assert_eq!(to_hex(&[0xde, 0xad, 0xbe, 0xef]), "DEADBEEF");
-        assert_eq!(compact_preview("SELECT\n  *\nFROM t", 50), "SELECT * FROM t");
+        assert_eq!(
+            compact_preview("SELECT\n  *\nFROM t", 50),
+            "SELECT * FROM t"
+        );
     }
 
     #[test]

@@ -97,7 +97,11 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
             }
         }
         let indent_w = display_width(&indent);
-        let prefix = if indent_w + 2 > width { String::new() } else { indent };
+        let prefix = if indent_w + 2 > width {
+            String::new()
+        } else {
+            indent
+        };
         let pref_w = display_width(&prefix);
         let body = trimmed.trim_end();
         let mut line = prefix.clone();
@@ -154,7 +158,7 @@ pub fn format_count(n: u64) -> String {
     let mut out = String::new();
     let len = digits.len();
     for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (len - i) % 3 == 0 {
+        if i > 0 && (len - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
@@ -216,7 +220,10 @@ mod tests {
             vec!["  alpha beta", "  gamma"]
         );
         // Long words still break by character when they cannot fit.
-        assert_eq!(wrap_text("short abcdefghij", 8), vec!["short", "abcdefgh", "ij"]);
+        assert_eq!(
+            wrap_text("short abcdefghij", 8),
+            vec!["short", "abcdefgh", "ij"]
+        );
     }
 
     #[test]

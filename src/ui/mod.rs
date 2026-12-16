@@ -84,12 +84,7 @@ where
 }
 
 pub fn in_rect(r: Rect, x: u16, y: u16) -> bool {
-    r.width > 0
-        && r.height > 0
-        && x >= r.x
-        && x < r.x + r.width
-        && y >= r.y
-        && y < r.y + r.height
+    r.width > 0 && r.height > 0 && x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
 }
 
 /// Write text clipped to `max_w` cells without adding an ellipsis.
@@ -115,14 +110,7 @@ pub fn put(buf: &mut Buffer, x: u16, y: u16, max_w: u16, text: &str, style: Styl
     put_raw(buf, x, y, max_w, &fitted, style)
 }
 
-pub fn put_right(
-    buf: &mut Buffer,
-    x: u16,
-    y: u16,
-    width: u16,
-    text: &str,
-    style: Style,
-) -> u16 {
+pub fn put_right(buf: &mut Buffer, x: u16, y: u16, width: u16, text: &str, style: Style) -> u16 {
     if width == 0 {
         return 0;
     }
@@ -221,16 +209,33 @@ pub fn draw_input(
     let chars: Vec<char> = text.chars().collect();
     let base = Style::default().fg(fg).bg(bg);
     let placeholder_style = Style::default().fg(C_FAINT).bg(bg);
-    let cursor_style = Style::default().fg(C_DARK).bg(C_ACCENT).add_modifier(bold());
+    let cursor_style = Style::default()
+        .fg(C_DARK)
+        .bg(C_ACCENT)
+        .add_modifier(bold());
     if chars.is_empty() {
         if focused {
             put_raw(buf, rect.x, rect.y, 1, " ", cursor_style);
             if rect.width > 1 {
                 let ph = fit(placeholder, (rect.width - 1) as usize);
-                put_raw(buf, rect.x + 1, rect.y, rect.width - 1, &ph, placeholder_style);
+                put_raw(
+                    buf,
+                    rect.x + 1,
+                    rect.y,
+                    rect.width - 1,
+                    &ph,
+                    placeholder_style,
+                );
             }
         } else {
-            put_raw(buf, rect.x, rect.y, rect.width, placeholder, placeholder_style);
+            put_raw(
+                buf,
+                rect.x,
+                rect.y,
+                rect.width,
+                placeholder,
+                placeholder_style,
+            );
         }
         return;
     }
@@ -270,7 +275,15 @@ pub fn draw_input(
 }
 
 /// Draw a labelled value line: dim label, then text. Returns the next y.
-pub fn draw_kv(buf: &mut Buffer, x: u16, y: u16, w: u16, label: &str, value: &str, value_style: Style) -> u16 {
+pub fn draw_kv(
+    buf: &mut Buffer,
+    x: u16,
+    y: u16,
+    w: u16,
+    label: &str,
+    value: &str,
+    value_style: Style,
+) -> u16 {
     if w == 0 {
         return y + 1;
     }
@@ -308,7 +321,10 @@ pub fn empty_state(
     )));
     for line in lines {
         for wrapped in wrap_text(line, inner_w) {
-            content.push(Line::from(Span::styled(wrapped, Style::default().fg(C_MUTED))));
+            content.push(Line::from(Span::styled(
+                wrapped,
+                Style::default().fg(C_MUTED),
+            )));
         }
     }
     if !hint.is_empty() {
@@ -397,7 +413,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         22
     };
     let ai_drawer_w: u16 = if area.width >= 128 { 42 } else { 40 };
-    let ai_inline = app.ai.open && area.width >= side_w + 36 + ai_drawer_w + 2;
+    let ai_open = app.ai.open && app.ai_enabled();
+    let ai_inline = ai_open && area.width >= side_w + 36 + ai_drawer_w + 2;
 
     if ai_inline {
         let [side_area, main_area, ai_area] = Layout::horizontal([
@@ -413,16 +430,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         layout.ai = Some(ai_area);
         ai::draw_ai(frame, app, ai_area, &mut hits, &mut layout, false);
     } else {
-        let [side_area, main_area] = Layout::horizontal([
-            Constraint::Length(side_w),
-            Constraint::Min(20),
-        ])
-        .areas(body_area);
+        let [side_area, main_area] =
+            Layout::horizontal([Constraint::Length(side_w), Constraint::Min(20)]).areas(body_area);
         layout.sidebar = side_area;
         layout.main = main_area;
         draw_sidebar(frame, app, side_area, &mut hits, &mut layout);
         draw_main(frame, app, main_area, &mut hits, &mut layout);
-        if app.ai.open {
+        if ai_open {
             // Overlay the drawer on the right side of the body for narrow terminals.
             let w = ai_drawer_w.min(body_area.width.saturating_sub(6)).max(28);
             let w = w.min(body_area.width);
@@ -464,7 +478,10 @@ fn draw_too_small(frame: &mut Frame, area: Rect) {
                     buf,
                     area,
                     y,
-                    &format!("Need at least 56 × 15 — current size {} × {}", area.width, area.height),
+                    &format!(
+                        "Need at least 56 × 15 — current size {} × {}",
+                        area.width, area.height
+                    ),
                     Style::default().fg(C_MUTED),
                 );
             }
@@ -499,11 +516,7 @@ fn draw_header(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<HitZ
                 return;
             }
             let y = area.y;
-            fill_spaces(
-                buf,
-                area,
-                Style::default().bg(C_SURFACE).fg(C_TEXT),
-            );
+            fill_spaces(buf, area, Style::default().bg(C_SURFACE).fg(C_TEXT));
             put_raw(
                 buf,
                 area.x,
@@ -529,8 +542,13 @@ fn draw_header(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<HitZ
                     Style::default().fg(C_MUTED)
                 };
                 let bg = if active { C_SELECT } else { C_SURFACE };
-                if let Some(rect) = pill(buf, x, y, area.right().saturating_sub(18), label, style, bg) {
-                    hits.push(HitZone { rect, hit: Hit::Nav(tab) });
+                if let Some(rect) =
+                    pill(buf, x, y, area.right().saturating_sub(18), label, style, bg)
+                {
+                    hits.push(HitZone {
+                        rect,
+                        hit: Hit::Nav(tab),
+                    });
                     x = rect.right();
                 } else {
                     break;
@@ -551,27 +569,41 @@ fn draw_header(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<HitZ
                     Style::default().fg(C_GREEN),
                     C_SURFACE_HI,
                 ) {
-                    hits.push(HitZone { rect, hit: Hit::HeaderVault });
+                    hits.push(HitZone {
+                        rect,
+                        hit: Hit::HeaderVault,
+                    });
                     right = rect.x.saturating_sub(1);
                 }
             }
-            // AI chip
-            if right > tabs_end + 7 {
-                let (style, bg) = if app.ai.open {
+            // AI chip: shows "AI off" while disabled; clicking it opens Settings.
+            let ai_label = if app.ai_enabled() {
+                "✦ AI"
+            } else {
+                "✦ AI off"
+            };
+            let ai_w = display_width(ai_label) as u16 + 2;
+            if right > tabs_end + ai_w + 1 {
+                let (style, bg) = if !app.ai_enabled() {
+                    (Style::default().fg(C_FAINT), C_SURFACE_HI)
+                } else if app.ai.open {
                     (Style::default().fg(C_PURPLE).add_modifier(bold()), C_SELECT)
                 } else {
                     (Style::default().fg(C_MUTED), C_SURFACE_HI)
                 };
                 if let Some(rect) = pill(
                     buf,
-                    right.saturating_sub(6),
+                    right.saturating_sub(ai_w),
                     y,
                     area.right(),
-                    "✦ AI",
+                    ai_label,
                     style,
                     bg,
                 ) {
-                    hits.push(HitZone { rect, hit: Hit::HeaderAi });
+                    hits.push(HitZone {
+                        rect,
+                        hit: Hit::HeaderAi,
+                    });
                     right = rect.x.saturating_sub(1);
                 }
             }
@@ -603,18 +635,27 @@ fn draw_header(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<HitZ
                         Color::Rgb(48, 20, 28),
                         format!("{} · failed", c.name),
                     ),
-                    (Some(c), ConnStatus::Disconnected) => (
+                    (Some(c), ConnStatus::Disconnected) => {
+                        ("○".to_string(), C_FAINT, C_SURFACE_HI, c.name.clone())
+                    }
+                    (None, _) => (
                         "○".to_string(),
                         C_FAINT,
                         C_SURFACE_HI,
-                        c.name.clone(),
+                        "No connection".to_string(),
                     ),
-                    (None, _) => ("○".to_string(), C_FAINT, C_SURFACE_HI, "No connection".to_string()),
                 };
                 let rect = Rect::new(conn_x, y, pill_w, 1);
                 fill_spaces(buf, rect, Style::default().bg(bg));
                 // dot (spinners can be 1 cell; clamp to 1)
-                put_raw(buf, conn_x, y, 1, &dot.chars().next().unwrap_or('●').to_string(), Style::default().fg(dot_color).bg(bg));
+                put_raw(
+                    buf,
+                    conn_x,
+                    y,
+                    1,
+                    &dot.chars().next().unwrap_or('●').to_string(),
+                    Style::default().fg(dot_color).bg(bg),
+                );
                 let text_x = conn_x + 2;
                 let text_w = pill_w.saturating_sub(3);
                 put_raw(
@@ -625,7 +666,10 @@ fn draw_header(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<HitZ
                     &fit(&label, text_w as usize),
                     Style::default().fg(C_TEXT).bg(bg),
                 );
-                hits.push(HitZone { rect, hit: Hit::HeaderConnection });
+                hits.push(HitZone {
+                    rect,
+                    hit: Hit::HeaderConnection,
+                });
             }
         }),
         area,
@@ -656,11 +700,7 @@ fn draw_sidebar(
 
     frame.render_widget(
         Painter(|buf: &mut Buffer, area: Rect| {
-            fill_spaces(
-                buf,
-                area,
-                Style::default().bg(C_SIDEBAR).fg(C_TEXT),
-            );
+            fill_spaces(buf, area, Style::default().bg(C_SIDEBAR).fg(C_TEXT));
             // right divider
             for y in area.y..area.bottom() {
                 put_raw(
@@ -681,7 +721,10 @@ fn draw_sidebar(
                 y,
                 content_w.saturating_sub(4),
                 "CONNECTIONS",
-                Style::default().fg(C_FAINT).bg(C_SIDEBAR).add_modifier(bold()),
+                Style::default()
+                    .fg(C_FAINT)
+                    .bg(C_SIDEBAR)
+                    .add_modifier(bold()),
             );
             if content_w >= 6 {
                 let plus = Rect::new(x + content_w - 2, y, 2, 1);
@@ -696,7 +739,10 @@ fn draw_sidebar(
                         .bg(C_SIDEBAR)
                         .add_modifier(bold()),
                 );
-                hits.push(HitZone { rect: plus, hit: Hit::NewConnection });
+                hits.push(HitZone {
+                    rect: plus,
+                    hit: Hit::NewConnection,
+                });
                 new_conn_rects.push(plus);
             }
             y += 1;
@@ -722,9 +768,15 @@ fn draw_sidebar(
                         y,
                         rect.width.saturating_sub(2),
                         "+ Add connection",
-                        Style::default().fg(C_ACCENT).bg(C_SELECT).add_modifier(bold()),
+                        Style::default()
+                            .fg(C_ACCENT)
+                            .bg(C_SELECT)
+                            .add_modifier(bold()),
                     );
-                    hits.push(HitZone { rect: Rect::new(x, y, content_w, 1), hit: Hit::NewConnection });
+                    hits.push(HitZone {
+                        rect: Rect::new(x, y, content_w, 1),
+                        hit: Hit::NewConnection,
+                    });
                     new_conn_rects.push(rect);
                     y += 1;
                 }
@@ -751,7 +803,8 @@ fn draw_sidebar(
                     }
                     let conn = &app.data.connections[idx];
                     let active = app.active_conn.as_deref() == Some(conn.id.as_str());
-                    let selected = focused && app.sidebar_section == SidebarSection::Connections && idx == sel;
+                    let selected =
+                        focused && app.sidebar_section == SidebarSection::Connections && idx == sel;
                     let bg = if selected {
                         C_SELECT_BRIGHT
                     } else if active {
@@ -763,20 +816,15 @@ fn draw_sidebar(
                     fill_spaces(buf, row, Style::default().bg(bg));
                     // left accent bar
                     if active {
-                        put_raw(
-                            buf,
-                            x,
-                            y,
-                            1,
-                            "▌",
-                            Style::default().fg(C_ACCENT).bg(bg),
-                        );
+                        put_raw(buf, x, y, 1, "▌", Style::default().fg(C_ACCENT).bg(bg));
                     }
                     // status dot
                     let (dot, dot_color) = if active {
                         match &app.conn_status {
                             ConnStatus::Ready => ("●", C_GREEN),
-                            ConnStatus::Connecting => (SPINNER[(now_tick as usize) % SPINNER.len()], C_AMBER),
+                            ConnStatus::Connecting => {
+                                (SPINNER[(now_tick as usize) % SPINNER.len()], C_AMBER)
+                            }
                             ConnStatus::Failed(_) => ("●", C_RED),
                             ConnStatus::Disconnected => ("○", C_FAINT),
                         }
@@ -793,7 +841,11 @@ fn draw_sidebar(
                     );
                     let badge = conn.kind.short();
                     let show_badge = content_w >= 24;
-                    let badge_w = if show_badge { display_width(badge) as u16 } else { 0 };
+                    let badge_w = if show_badge {
+                        display_width(badge) as u16
+                    } else {
+                        0
+                    };
                     let name_x = x + 3;
                     let name_w = if show_badge {
                         content_w.saturating_sub(3 + badge_w + 2)
@@ -837,7 +889,10 @@ fn draw_sidebar(
 
             // --- Lower tabs ---------------------------------------------
             if y < area.bottom() {
-                let tabs = [(" Objects ", SidebarTab::Objects), (" Saved ", SidebarTab::Saved)];
+                let tabs = [
+                    (" Objects ", SidebarTab::Objects),
+                    (" Saved ", SidebarTab::Saved),
+                ];
                 let mut tx = x + 1;
                 for (label, tab) in tabs {
                     let active = app.sidebar_tab == tab;
@@ -848,7 +903,10 @@ fn draw_sidebar(
                     };
                     let bg = if active { C_SELECT } else { C_SIDEBAR };
                     if let Some(rect) = pill(buf, tx, y, x + content_w, label, style, bg) {
-                        hits.push(HitZone { rect, hit: Hit::SidebarTab(tab) });
+                        hits.push(HitZone {
+                            rect,
+                            hit: Hit::SidebarTab(tab),
+                        });
                         tx = rect.right();
                     } else {
                         break;
@@ -864,19 +922,13 @@ fn draw_sidebar(
                     match app.sidebar_tab {
                         SidebarTab::Objects => {
                             draw_objects_list(
-                                buf,
-                                app,
-                                x,
-                                list_top,
-                                list_h,
-                                content_w,
-                                focused,
-                                now_tick,
-                                hits,
+                                buf, app, x, list_top, list_h, content_w, focused, now_tick, hits,
                             );
                         }
                         SidebarTab::Saved => {
-                            draw_saved_list(buf, app, x, list_top, list_h, content_w, focused, hits);
+                            draw_saved_list(
+                                buf, app, x, list_top, list_h, content_w, focused, hits,
+                            );
                         }
                     }
                 }
@@ -920,7 +972,13 @@ fn draw_objects_list(
     }
     if app.schema.is_none() {
         let (msg, color) = if app.schema_loading {
-            (format!("{} Loading schema…", SPINNER[(tick as usize) % SPINNER.len()]), C_MUTED)
+            (
+                format!(
+                    "{} Loading schema…",
+                    SPINNER[(tick as usize) % SPINNER.len()]
+                ),
+                C_MUTED,
+            )
         } else if let ConnStatus::Failed(_) = &app.conn_status {
             ("Connection failed".to_string(), C_RED)
         } else {
@@ -961,10 +1019,9 @@ fn draw_objects_list(
     }
     app.sidebar_obj_scroll = app.sidebar_obj_scroll.min(len.saturating_sub(view));
     let scroll = app.sidebar_obj_scroll;
-    let mut y = top;
-    for r in 0..view {
+    for (r, y) in (0..view).zip(top..top + height) {
         let idx = scroll + r;
-        if idx >= len || y >= top + height {
+        if idx >= len {
             break;
         }
         let table = &schema.tables[idx];
@@ -983,14 +1040,7 @@ fn draw_objects_list(
             crate::db::TableKind::Table => ("▦", C_ACCENT),
             crate::db::TableKind::View => ("◇", C_PURPLE),
         };
-        put_raw(
-            buf,
-            x + 1,
-            y,
-            1,
-            icon,
-            Style::default().fg(color).bg(bg),
-        );
+        put_raw(buf, x + 1, y, 1, icon, Style::default().fg(color).bg(bg));
         let name_w = width.saturating_sub(3);
         put_raw(
             buf,
@@ -1007,10 +1057,10 @@ fn draw_objects_list(
             rect: row,
             hit: Hit::Table(table.key()),
         });
-        y += 1;
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_saved_list(
     buf: &mut Buffer,
     app: &mut App,
@@ -1053,10 +1103,9 @@ fn draw_saved_list(
     }
     app.sidebar_saved_scroll = app.sidebar_saved_scroll.min(len.saturating_sub(view));
     let scroll = app.sidebar_saved_scroll;
-    let mut y = top;
-    for r in 0..view {
+    for (r, y) in (0..view).zip(top..top + height) {
         let idx = scroll + r;
-        if idx >= len || y >= top + height {
+        if idx >= len {
             break;
         }
         let snippet = &app.data.snippets[idx];
@@ -1071,14 +1120,7 @@ fn draw_saved_list(
         };
         let row = Rect::new(x, y, width, 1);
         fill_spaces(buf, row, Style::default().bg(bg));
-        put_raw(
-            buf,
-            x + 1,
-            y,
-            1,
-            "◆",
-            Style::default().fg(C_PURPLE).bg(bg),
-        );
+        put_raw(buf, x + 1, y, 1, "◆", Style::default().fg(C_PURPLE).bg(bg));
         let name_w = width.saturating_sub(3);
         put_raw(
             buf,
@@ -1095,7 +1137,6 @@ fn draw_saved_list(
             rect: row,
             hit: Hit::Snippet(snippet.id.clone()),
         });
-        y += 1;
     }
 }
 
@@ -1109,6 +1150,7 @@ fn status_right(app: &App) -> String {
             crate::app::Overlay::ConnectionForm(_) => "Tab next · Ctrl+S save · Esc cancel".into(),
             crate::app::Overlay::BackupForm(_) => "Tab next · ←/→ change · Ctrl+S save".into(),
             crate::app::Overlay::SnippetForm(_) => "Enter save · Esc cancel".into(),
+            crate::app::Overlay::Settings(_) => "Tab fields · Ctrl+S save · Esc cancel".into(),
             crate::app::Overlay::Confirm(_) => "←/→ choose · Enter confirm · Esc cancel".into(),
             crate::app::Overlay::Message(_) => "Enter / Esc close".into(),
             crate::app::Overlay::Palette(_) => "↑↓ select · Enter run · Esc close".into(),
@@ -1124,21 +1166,25 @@ fn status_right(app: &App) -> String {
     match app.focus {
         Focus::Editor => format!("Ln {}, Col {}", app.editor.row + 1, app.editor.col + 1),
         Focus::Results => {
-            if let Some(outcome) = &app.outcome {
-                if let Some(res) = outcome.results.get(app.active_result) {
-                    if res.is_tabular() && !res.rows.is_empty() {
-                        let cur = app.result_cursors.get(app.active_result).copied().unwrap_or_default();
-                        let col = res.columns.get(cur.col).map(|s| s.as_str()).unwrap_or("?");
-                        return format!(
-                            "Row {}/{} · Col {}/{} {}",
-                            cur.row + 1,
-                            format_count(res.rows.len() as u64),
-                            cur.col + 1,
-                            res.columns.len(),
-                            fit(col, 18)
-                        );
-                    }
-                }
+            if let Some(outcome) = &app.outcome
+                && let Some(res) = outcome.results.get(app.active_result)
+                && res.is_tabular()
+                && !res.rows.is_empty()
+            {
+                let cur = app
+                    .result_cursors
+                    .get(app.active_result)
+                    .copied()
+                    .unwrap_or_default();
+                let col = res.columns.get(cur.col).map(|s| s.as_str()).unwrap_or("?");
+                return format!(
+                    "Row {}/{} · Col {}/{} {}",
+                    cur.row + 1,
+                    format_count(res.rows.len() as u64),
+                    cur.col + 1,
+                    res.columns.len(),
+                    fit(col, 18)
+                );
             }
             "Results".into()
         }
@@ -1153,6 +1199,20 @@ fn status_right(app: &App) -> String {
                 }
             } else {
                 "No table open".into()
+            }
+        }
+        Focus::DataEdit => {
+            if let (Some(edit), Some(tab)) =
+                (&app.cell_edit, app.data_tabs.get(app.active_data_tab))
+            {
+                let col = tab.columns.get(edit.col).map(|s| s.as_str()).unwrap_or("?");
+                let row = tab.page * tab.page_size as u64 + edit.row as u64 + 1;
+                format!(
+                    "Editing {col} · Row {row}{}",
+                    if edit.set_null { " · NULL" } else { "" }
+                )
+            } else {
+                "Editing cell".into()
             }
         }
         Focus::Backups => {
@@ -1182,6 +1242,12 @@ fn hint_pairs(app: &App) -> Vec<(&'static str, &'static str)> {
             crate::app::Overlay::SnippetForm(_) => {
                 vec![("Enter", "save"), ("Esc", "cancel")]
             }
+            crate::app::Overlay::Settings(_) => vec![
+                ("Tab/↑↓", "field"),
+                ("←→/Space", "toggle/change"),
+                ("Enter", "next/save"),
+                ("Esc", "cancel"),
+            ],
             crate::app::Overlay::Confirm(_) => {
                 vec![("←/→", "choose"), ("y", "confirm"), ("n/Esc", "cancel")]
             }
@@ -1191,12 +1257,23 @@ fn hint_pairs(app: &App) -> Vec<(&'static str, &'static str)> {
             }
             crate::app::Overlay::Help(_) => vec![("↑↓", "scroll"), ("Esc", "close")],
             crate::app::Overlay::Record(_) => {
-                vec![("↑↓", "field"), ("y", "copy cell"), ("Y", "copy row"), ("Esc", "close")]
+                vec![
+                    ("↑↓", "field"),
+                    ("y", "copy cell"),
+                    ("Y", "copy row"),
+                    ("Esc", "close"),
+                ]
             }
             crate::app::Overlay::History(_) => {
-                vec![("↑↓", "select"), ("Enter", "load into editor"), ("Esc", "close")]
+                vec![
+                    ("↑↓", "select"),
+                    ("Enter", "load into editor"),
+                    ("Esc", "close"),
+                ]
             }
-            crate::app::Overlay::Context(_) => vec![("↑↓", "select"), ("Enter", "run"), ("Esc", "close")],
+            crate::app::Overlay::Context(_) => {
+                vec![("↑↓", "select"), ("Enter", "run"), ("Esc", "close")]
+            }
         };
     }
     match app.focus {
@@ -1226,14 +1303,20 @@ fn hint_pairs(app: &App) -> Vec<(&'static str, &'static str)> {
         ],
         Focus::DataGrid => vec![
             ("↑↓←→", "cells"),
-            ("Enter", "detail"),
+            ("Enter/e", "edit cell"),
             ("f", "filter"),
             ("s", "sort"),
             ("[ ]", "page"),
             ("y/Y", "copy"),
-            ("Esc", "editor"),
+            ("o", "detail"),
         ],
         Focus::DataFilter => vec![("Enter", "apply filter"), ("Esc", "cancel")],
+        Focus::DataEdit => vec![
+            ("Enter", "save"),
+            ("Esc", "cancel"),
+            ("F8", "NULL"),
+            ("Ctrl+U", "clear draft"),
+        ],
         Focus::Backups => vec![
             ("n", "new"),
             ("e", "edit"),
@@ -1254,10 +1337,22 @@ fn hint_pairs(app: &App) -> Vec<(&'static str, &'static str)> {
             ],
             SidebarSection::Lower => match app.sidebar_tab {
                 SidebarTab::Objects => {
-                    vec![("↑↓", "select"), ("Enter", "browse"), ("←/→", "objects/saved"), ("Tab", "connections"), ("Esc", "back")]
+                    vec![
+                        ("↑↓", "select"),
+                        ("Enter", "browse"),
+                        ("←/→", "objects/saved"),
+                        ("Tab", "connections"),
+                        ("Esc", "back"),
+                    ]
                 }
                 SidebarTab::Saved => {
-                    vec![("↑↓", "select"), ("Enter", "load SQL"), ("d", "delete"), ("←/→", "objects/saved"), ("Esc", "back")]
+                    vec![
+                        ("↑↓", "select"),
+                        ("Enter", "load SQL"),
+                        ("d", "delete"),
+                        ("←/→", "objects/saved"),
+                        ("Esc", "back"),
+                    ]
                 }
             },
         },
@@ -1280,9 +1375,19 @@ fn draw_status(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<HitZ
             let y = area.y;
             fill_spaces(buf, area, Style::default().bg(C_SURFACE).fg(C_TEXT));
             // accent line along the top edge of the bar
-            put_raw(buf, area.x, y, 1, "▌", Style::default().fg(C_ACCENT).bg(C_SURFACE));
+            put_raw(
+                buf,
+                area.x,
+                y,
+                1,
+                "▌",
+                Style::default().fg(C_ACCENT).bg(C_SURFACE),
+            );
             let right = status_right(app);
-            let right_max = area.width.saturating_sub(12).min(display_width(&right) as u16);
+            let right_max = area
+                .width
+                .saturating_sub(12)
+                .min(display_width(&right) as u16);
             let right_shown = fit(&right, right_max as usize);
             let right_w = display_width(&right_shown) as u16;
             put_raw(
@@ -1310,7 +1415,10 @@ fn draw_status(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<HitZ
                     left_x,
                     y,
                     left_w,
-                    &format!(" {icon} {} ", fit(&toast.text, left_w.saturating_sub(5) as usize)),
+                    &format!(
+                        " {icon} {} ",
+                        fit(&toast.text, left_w.saturating_sub(5) as usize)
+                    ),
                     Style::default().fg(color).bg(bg).add_modifier(bold()),
                 );
                 return;
@@ -1334,19 +1442,27 @@ fn draw_status(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<HitZ
                     y,
                     kw,
                     &key_label,
-                    Style::default().fg(C_ACCENT).bg(C_SURFACE_HI).add_modifier(bold()),
+                    Style::default()
+                        .fg(C_ACCENT)
+                        .bg(C_SURFACE_HI)
+                        .add_modifier(bold()),
                 );
                 x += kw + 1;
                 let avail = end.saturating_sub(x + 1);
                 if avail == 0 {
                     break;
                 }
-                let lw = put(buf, x, y, avail, label, Style::default().fg(C_MUTED).bg(C_SURFACE));
+                let lw = put(
+                    buf,
+                    x,
+                    y,
+                    avail,
+                    label,
+                    Style::default().fg(C_MUTED).bg(C_SURFACE),
+                );
                 x += lw + 2;
             }
         }),
         area,
     );
 }
-
-

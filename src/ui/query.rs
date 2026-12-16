@@ -11,8 +11,7 @@ use super::grid::{self, GridKind, GridSpec};
 use super::{
     C_ACCENT, C_AMBER, C_BG, C_BORDER, C_CYAN, C_DARK, C_EDITOR_LINE, C_ERROR_BG, C_FAINT, C_GREEN,
     C_MUTED, C_ORANGE, C_PANEL, C_PURPLE, C_RED, C_SELECT, C_SELECT_BRIGHT, C_SURFACE_HI, C_TEXT,
-    Painter, bold, empty_state, fill_spaces, italic, panel_block, pill, put, put_raw,
-    spinner,
+    Painter, bold, empty_state, fill_spaces, italic, panel_block, pill, put, put_raw, spinner,
 };
 use crate::app::{App, ConnStatus, Focus, GridCursor, Hit, HitZone, LayoutInfo};
 use crate::db::QueryError;
@@ -64,14 +63,24 @@ fn draw_toolbar(frame: &mut Frame, app: &App, area: Rect, hits: &mut Vec<HitZone
             let end = area.right().saturating_sub(1);
             let mut x = area.x;
             // Run
-            let run_label = if running { format!("{spin} Running…") } else { "▶ Run".to_string() };
+            let run_label = if running {
+                format!("{spin} Running…")
+            } else {
+                "▶ Run".to_string()
+            };
             let (run_style, run_bg) = if running {
-                (Style::default().fg(C_AMBER).add_modifier(bold()), super::C_WARN_BG)
+                (
+                    Style::default().fg(C_AMBER).add_modifier(bold()),
+                    super::C_WARN_BG,
+                )
             } else {
                 (Style::default().fg(C_DARK).add_modifier(bold()), C_ACCENT)
             };
             if let Some(rect) = pill(buf, x, y, end, &run_label, run_style, run_bg) {
-                hits.push(HitZone { rect, hit: Hit::RunQuery });
+                hits.push(HitZone {
+                    rect,
+                    hit: Hit::RunQuery,
+                });
                 x = rect.right() + 1;
             }
             // Save
@@ -81,18 +90,26 @@ fn draw_toolbar(frame: &mut Frame, app: &App, area: Rect, hits: &mut Vec<HitZone
                 Style::default().fg(C_TEXT)
             };
             if let Some(rect) = pill(buf, x, y, end, "Save", save_style, C_SURFACE_HI) {
-                hits.push(HitZone { rect, hit: Hit::SaveSnippet });
+                hits.push(HitZone {
+                    rect,
+                    hit: Hit::SaveSnippet,
+                });
                 x = rect.right() + 1;
             }
-            // AI
-            let (ai_style, ai_bg) = if app.ai.open {
-                (Style::default().fg(C_PURPLE).add_modifier(bold()), C_SELECT)
-            } else {
-                (Style::default().fg(C_MUTED), C_SURFACE_HI)
-            };
-            if let Some(rect) = pill(buf, x, y, end, "✦ AI", ai_style, ai_bg) {
-                hits.push(HitZone { rect, hit: Hit::ToggleAi });
-                x = rect.right() + 1;
+            // AI toggle is only offered in the toolbar when AI is enabled in Settings.
+            if app.ai_enabled() {
+                let (ai_style, ai_bg) = if app.ai.open {
+                    (Style::default().fg(C_PURPLE).add_modifier(bold()), C_SELECT)
+                } else {
+                    (Style::default().fg(C_MUTED), C_SURFACE_HI)
+                };
+                if let Some(rect) = pill(buf, x, y, end, "✦ AI", ai_style, ai_bg) {
+                    hits.push(HitZone {
+                        rect,
+                        hit: Hit::ToggleAi,
+                    });
+                    x = rect.right() + 1;
+                }
             }
             // Clear
             let clear_style = if empty {
@@ -101,7 +118,10 @@ fn draw_toolbar(frame: &mut Frame, app: &App, area: Rect, hits: &mut Vec<HitZone
                 Style::default().fg(C_TEXT)
             };
             if let Some(rect) = pill(buf, x, y, end, "Clear", clear_style, C_SURFACE_HI) {
-                hits.push(HitZone { rect, hit: Hit::ClearEditor });
+                hits.push(HitZone {
+                    rect,
+                    hit: Hit::ClearEditor,
+                });
                 x = rect.right() + 1;
             }
             // Refresh schema
@@ -114,7 +134,10 @@ fn draw_toolbar(frame: &mut Frame, app: &App, area: Rect, hits: &mut Vec<HitZone
                 Style::default().fg(C_MUTED),
                 C_SURFACE_HI,
             ) {
-                hits.push(HitZone { rect, hit: Hit::RefreshSchema });
+                hits.push(HitZone {
+                    rect,
+                    hit: Hit::RefreshSchema,
+                });
                 x = rect.right() + 1;
             }
             // Right-side context hint: only draw it when a complete short
@@ -123,15 +146,21 @@ fn draw_toolbar(frame: &mut Frame, app: &App, area: Rect, hits: &mut Vec<HitZone
             if remain >= 10 {
                 let hint = if app.schema_loading {
                     format!("{} syncing schema…", spinner(app))
+                } else if !app.ai_enabled() {
+                    "F5 run · Ctrl+S save".to_string()
                 } else if app.ai.open {
                     "F5 run · F2 AI · Ctrl+S".to_string()
                 } else {
                     "F5 run · Ctrl+S · F2 AI".to_string()
                 };
-                let candidates = [hint.as_str(), "F5 run · F2 AI", "F5 run"];
+                let candidates = if app.ai_enabled() {
+                    [hint.as_str(), "F5 run · F2 AI", "F5 run"]
+                } else {
+                    [hint.as_str(), "F5 run · Ctrl+S save", "F5 run"]
+                };
                 if let Some(chosen) = candidates
                     .iter()
-                    .find(|c| display_width(c) <= remain)
+                    .find(|c| !c.is_empty() && display_width(c) <= remain)
                     .copied()
                 {
                     let w = display_width(chosen) as u16;
@@ -182,11 +211,11 @@ impl SpanBuilder {
     }
 
     fn flush(&mut self) {
-        if let Some(style) = self.style.take() {
-            if !self.run.is_empty() {
-                let text = std::mem::take(&mut self.run);
-                self.spans.push(Span::styled(text, style));
-            }
+        if let Some(style) = self.style.take()
+            && !self.run.is_empty()
+        {
+            let text = std::mem::take(&mut self.run);
+            self.spans.push(Span::styled(text, style));
         }
     }
 
@@ -229,17 +258,25 @@ fn build_editor_spans(
     focused: bool,
     scroll_col: usize,
     text_width: usize,
+    ai_enabled: bool,
 ) -> Vec<Span<'static>> {
     let chars: Vec<char> = line.chars().collect();
     let mut kinds = vec![TokenKind::Whitespace; chars.len()];
     for span in tokens {
-        for ci in span.start..span.end.min(chars.len()) {
-            kinds[ci] = span.kind;
+        for kind in kinds
+            .iter_mut()
+            .take(span.end.min(chars.len()))
+            .skip(span.start)
+        {
+            *kind = span.kind;
         }
     }
     let selection = editor.selection_bounds();
     let cursor_here = editor.row == row_idx;
-    let cursor_style = Style::default().fg(C_DARK).bg(C_ACCENT).add_modifier(bold());
+    let cursor_style = Style::default()
+        .fg(C_DARK)
+        .bg(C_ACCENT)
+        .add_modifier(bold());
     let mut sb = SpanBuilder::new(chars.len() + 2);
     let mut cell_x = 0usize;
     for (ci, ch) in chars.iter().enumerate() {
@@ -272,14 +309,21 @@ fn build_editor_spans(
         let hint: &str = if text_width >= 64 {
             " Write SQL here · F5 run · Ctrl+S save · Ctrl+P commands"
         } else if text_width >= 38 {
-            " Write SQL · F5 run · Ctrl+S · F2 AI"
+            if ai_enabled {
+                " Write SQL · F5 run · Ctrl+S · F2 AI"
+            } else {
+                " Write SQL · F5 run · Ctrl+S save"
+            }
         } else {
             " Write SQL · F5 run"
         };
         for ch in hint.chars() {
             sb.push(
                 ch,
-                Style::default().fg(C_FAINT).bg(line_bg).add_modifier(italic()),
+                Style::default()
+                    .fg(C_FAINT)
+                    .bg(line_bg)
+                    .add_modifier(italic()),
             );
         }
     }
@@ -303,10 +347,7 @@ fn draw_editor(frame: &mut Frame, app: &mut App, area: Rect, layout: &mut Layout
             " SQL Editor ",
             Style::default().fg(C_TEXT).add_modifier(bold()),
         ),
-        Span::styled(
-            format!("· {kind_label} "),
-            Style::default().fg(C_FAINT),
-        ),
+        Span::styled(format!("· {kind_label} "), Style::default().fg(C_FAINT)),
     ]);
     let pos_color = if focused { C_ACCENT } else { C_MUTED };
     let right = Line::from(vec![
@@ -352,14 +393,21 @@ fn draw_editor(frame: &mut Frame, app: &mut App, area: Rect, layout: &mut Layout
                     break;
                 }
                 let current = row_idx == editor.row;
-                let line_bg = if current && focused { C_EDITOR_LINE } else { C_PANEL };
+                let line_bg = if current && focused {
+                    C_EDITOR_LINE
+                } else {
+                    C_PANEL
+                };
                 if line_bg != C_PANEL {
                     super::set_bg(buf, Rect::new(inner.x, y, inner.width, 1), line_bg);
                 }
                 // line number + separator
                 let num = (row_idx + 1).to_string();
                 let num_style = if current {
-                    Style::default().fg(C_ACCENT).bg(line_bg).add_modifier(bold())
+                    Style::default()
+                        .fg(C_ACCENT)
+                        .bg(line_bg)
+                        .add_modifier(bold())
                 } else {
                     Style::default().fg(C_FAINT).bg(line_bg)
                 };
@@ -382,6 +430,7 @@ fn draw_editor(frame: &mut Frame, app: &mut App, area: Rect, layout: &mut Layout
                     focused,
                     scroll_col,
                     text_w as usize,
+                    app.ai_enabled(),
                 );
                 if !spans.is_empty() {
                     let line = Line::from(spans);
@@ -455,15 +504,18 @@ fn draw_results(
                         format_count(rows as u64),
                         if rows == 1 { "row" } else { "rows" },
                         res.columns.len(),
-                        if res.columns.len() == 1 { "col" } else { "cols" }
+                        if res.columns.len() == 1 {
+                            "col"
+                        } else {
+                            "cols"
+                        }
                     )
                 } else {
-                    let txt = match res.rows_affected {
+                    match res.rows_affected {
                         Some(0) => " statement executed ".to_string(),
                         Some(n) => format!(" {} rows affected ", format_count(n)),
                         None => " done ".to_string(),
-                    };
-                    txt
+                    }
                 };
             }
         } else if outcome.error.is_some() {
@@ -474,10 +526,7 @@ fn draw_results(
             right_text = " error ".to_string();
         }
     } else if !app.query_running {
-        title_spans.push(Span::styled(
-            "· idle ",
-            Style::default().fg(C_FAINT),
-        ));
+        title_spans.push(Span::styled("· idle ", Style::default().fg(C_FAINT)));
     }
     if app.query_running {
         title_spans.push(Span::styled(
@@ -510,22 +559,13 @@ fn draw_results(
 fn draw_results_inner(buf: &mut Buffer, app: &mut App, inner: Rect, hits: &mut Vec<HitZone>) {
     if app.query_running && app.outcome.is_none() {
         let spin = spinner(app).to_string();
-        empty_state(
-            buf,
-            inner,
-            &spin,
-            C_ACCENT,
-            "Running query…",
-            &[],
-            "",
-        );
+        empty_state(buf, inner, &spin, C_ACCENT, "Running query…", &[], "");
         return;
     }
-    let Some(outcome_snapshot_present) = app.outcome.as_ref().map(|_| ()) else {
+    if app.outcome.is_none() {
         draw_query_empty_state(buf, inner, app);
         return;
-    };
-    let _ = outcome_snapshot_present;
+    }
 
     // Split error and results without holding a mutable borrow across calls.
     let result_len = app.outcome.as_ref().map(|o| o.results.len()).unwrap_or(0);
@@ -538,7 +578,8 @@ fn draw_results_inner(buf: &mut Buffer, app: &mut App, inner: Rect, hits: &mut V
             fill_spaces(buf, inner, Style::default().bg(C_ERROR_BG));
             let lines = vec![
                 msg,
-                "Press F2 and choose Fix to ask the AI assistant for a corrected query.".to_string(),
+                "Press F2 and choose Fix to ask the AI assistant for a corrected query."
+                    .to_string(),
             ];
             empty_state(buf, inner, "✕", C_RED, "Query failed", &lines, "");
         } else {
@@ -566,7 +607,8 @@ fn draw_results_inner(buf: &mut Buffer, app: &mut App, inner: Rect, hits: &mut V
     }
 
     // Error footer for partially successful multi-statement scripts.
-    let (footer_lines, footer_truncated) = match app.outcome.as_ref().and_then(|o| o.error.as_ref()) {
+    let (footer_lines, footer_truncated) = match app.outcome.as_ref().and_then(|o| o.error.as_ref())
+    {
         Some(err) if content.height > 1 => {
             let msg = format_query_error(err);
             let wrapped = wrap_text(&msg, content.width.saturating_sub(4).max(1) as usize);
@@ -590,27 +632,24 @@ fn draw_results_inner(buf: &mut Buffer, app: &mut App, inner: Rect, hits: &mut V
             .map(|r| r.is_tabular())
             .unwrap_or(false);
         if !tabular {
-            let (affected_txt, preview, elapsed, truncated) = match app
-                .outcome
-                .as_ref()
-                .and_then(|o| o.results.get(active))
-            {
-                Some(res) => (
-                    match res.rows_affected {
-                        Some(0) => "Statement executed successfully".to_string(),
-                        Some(n) => format!(
-                            "{} row{} affected",
-                            format_count(n),
-                            if n == 1 { "" } else { "s" }
-                        ),
-                        None => "Statement completed".to_string(),
-                    },
-                    res.statement_preview.clone(),
-                    app.outcome.as_ref().map(|o| o.elapsed_ms).unwrap_or(0),
-                    res.truncated,
-                ),
-                None => (String::new(), String::new(), 0, false),
-            };
+            let (affected_txt, preview, elapsed, truncated) =
+                match app.outcome.as_ref().and_then(|o| o.results.get(active)) {
+                    Some(res) => (
+                        match res.rows_affected {
+                            Some(0) => "Statement executed successfully".to_string(),
+                            Some(n) => format!(
+                                "{} row{} affected",
+                                format_count(n),
+                                if n == 1 { "" } else { "s" }
+                            ),
+                            None => "Statement completed".to_string(),
+                        },
+                        res.statement_preview.clone(),
+                        app.outcome.as_ref().map(|o| o.elapsed_ms).unwrap_or(0),
+                        res.truncated,
+                    ),
+                    None => (String::new(), String::new(), 0, false),
+                };
             let _ = truncated;
             draw_command_result(buf, content, &affected_txt, &preview, elapsed);
         } else if let Some(outcome) = app.outcome.as_ref() {
@@ -664,12 +703,18 @@ fn draw_query_empty_state(buf: &mut Buffer, inner: Rect, app: &App) {
             fill_spaces(buf, inner, Style::default().bg(C_ERROR_BG));
             let lines = vec![
                 fit(msg.lines().next().unwrap_or(msg.as_str()), 160),
-                "Click the connection again in the sidebar to retry, or edit it with e after F4.".to_string(),
+                "Click the connection again in the sidebar to retry, or edit it with e after F4."
+                    .to_string(),
             ];
             empty_state(buf, inner, "✕", C_RED, "Connection failed", &lines, "");
         }
         _ => {
             if app.session.is_some() {
+                let footer = if app.ai_enabled() {
+                    "F2 AI assistant · Ctrl+P commands · F1 shortcuts"
+                } else {
+                    "Ctrl+P commands · F1 shortcuts"
+                };
                 empty_state(
                     buf,
                     inner,
@@ -678,10 +723,12 @@ fn draw_query_empty_state(buf: &mut Buffer, inner: Rect, app: &App) {
                     "Ready to query",
                     &[
                         "Write SQL in the editor above, then press F5 or click ▶ Run.".to_string(),
-                        "Select a cell and press Enter for full row details; y copies it.".to_string(),
-                        "Nothing leaves this machine unless you explicitly run an AI action.".to_string(),
+                        "Select a cell and press Enter for full row details; y copies it."
+                            .to_string(),
+                        "Nothing leaves this machine unless you explicitly run an AI action."
+                            .to_string(),
                     ],
-                    "F2 AI assistant · Ctrl+P commands · F1 shortcuts",
+                    footer,
                 );
             } else {
                 empty_state(
@@ -691,7 +738,8 @@ fn draw_query_empty_state(buf: &mut Buffer, inner: Rect, app: &App) {
                     C_ACCENT,
                     "No database connected",
                     &[
-                        "Pick a connection in the left sidebar, or press Ctrl+P → Connect.".to_string(),
+                        "Pick a connection in the left sidebar, or press Ctrl+P → Connect."
+                            .to_string(),
                         "Saved SQL is available in the sidebar's Saved tab.".to_string(),
                     ],
                     "Ctrl+P commands · F4 sidebar · F1 help",
@@ -766,7 +814,10 @@ fn draw_error_footer(buf: &mut Buffer, rect: Rect, lines: &[String], truncated: 
             y,
             3,
             prefix,
-            Style::default().fg(C_RED).bg(C_ERROR_BG).add_modifier(bold()),
+            Style::default()
+                .fg(C_RED)
+                .bg(C_ERROR_BG)
+                .add_modifier(bold()),
         );
         let mut text = line.clone();
         if i + 1 == lines.len() && truncated {
@@ -778,12 +829,20 @@ fn draw_error_footer(buf: &mut Buffer, rect: Rect, lines: &[String], truncated: 
             y,
             rect.width.saturating_sub(4),
             &text,
-            Style::default().fg(Color::Rgb(254, 202, 202)).bg(C_ERROR_BG),
+            Style::default()
+                .fg(Color::Rgb(254, 202, 202))
+                .bg(C_ERROR_BG),
         );
     }
 }
 
-fn draw_command_result(buf: &mut Buffer, area: Rect, affected: &str, preview: &str, elapsed_ms: u64) {
+fn draw_command_result(
+    buf: &mut Buffer,
+    area: Rect,
+    affected: &str,
+    preview: &str,
+    elapsed_ms: u64,
+) {
     if area.width < 8 || area.height == 0 {
         return;
     }
@@ -798,7 +857,7 @@ fn draw_command_result(buf: &mut Buffer, area: Rect, affected: &str, preview: &s
             Style::default().fg(C_TEXT).add_modifier(bold()),
         )),
         Line::from(Span::styled(
-            format!("{}", crate::text::format_duration_ms(elapsed_ms)),
+            crate::text::format_duration_ms(elapsed_ms).to_string(),
             Style::default().fg(C_FAINT),
         )),
         Line::from(""),

@@ -54,17 +54,17 @@ fn tls_connector() -> Result<MakeRustlsConnect, String> {
 pub fn format_pg_error(err: &tokio_postgres::Error) -> String {
     if let Some(db) = err.as_db_error() {
         let mut out = format!("{}: {}", db.severity(), db.message());
-        if let Some(detail) = db.detail() {
-            if !detail.trim().is_empty() {
-                out.push_str("\nDETAIL: ");
-                out.push_str(detail.trim());
-            }
+        if let Some(detail) = db.detail()
+            && !detail.trim().is_empty()
+        {
+            out.push_str("\nDETAIL: ");
+            out.push_str(detail.trim());
         }
-        if let Some(hint) = db.hint() {
-            if !hint.trim().is_empty() {
-                out.push_str("\nHINT: ");
-                out.push_str(hint.trim());
-            }
+        if let Some(hint) = db.hint()
+            && !hint.trim().is_empty()
+        {
+            out.push_str("\nHINT: ");
+            out.push_str(hint.trim());
         }
         if let Some(pos) = db.position() {
             match pos {
@@ -179,7 +179,9 @@ pub async fn test_connection(cfg: &ConnectionConfig) -> Result<String, String> {
     }
 }
 
-fn rows_from_messages(messages: Vec<SimpleQueryMessage>) -> (Vec<String>, Vec<Vec<Option<String>>>) {
+fn rows_from_messages(
+    messages: Vec<SimpleQueryMessage>,
+) -> (Vec<String>, Vec<Vec<Option<String>>>) {
     let mut columns = Vec::new();
     let mut rows = Vec::new();
     for msg in messages {
@@ -219,7 +221,13 @@ const COLUMNS_SQL: &str = "\
 SELECT n.nspname::text AS schema, c.relname::text AS table_name,
        a.attname::text AS column_name,
        format_type(a.atttypid, a.atttypmod) AS data_type,
-       (NOT a.attnotnull)::text AS nullable
+       (NOT a.attnotnull)::text AS nullable,
+       EXISTS (
+           SELECT 1 FROM pg_index i
+           WHERE i.indrelid = c.oid
+             AND i.indisprimary
+             AND a.attnum = ANY(i.indkey)
+       )::text AS is_primary_key
 FROM pg_attribute a
 JOIN pg_class c ON c.oid = a.attrelid
 JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -255,7 +263,11 @@ pub async fn load_schema(session: &PostgresSession) -> Result<Schema, String> {
         }
         index.insert(key, tables.len());
         tables.push(TableInfo {
-            schema: if schema.is_empty() { None } else { Some(schema) },
+            schema: if schema.is_empty() {
+                None
+            } else {
+                Some(schema)
+            },
             name,
             kind,
             columns: Vec::new(),
@@ -275,12 +287,27 @@ pub async fn load_schema(session: &PostgresSession) -> Result<Schema, String> {
         let schema = row[0].clone().unwrap_or_default();
         let table = row[1].clone().unwrap_or_default();
         if let Some(&idx) = index.get(&(schema, table)) {
-            let nullable = row[4].as_deref() != Some("f");
+            // `::text` casts render booleans as "true"/"false" (wire-format
+            // `bool` columns arrive as "t"/"f"); accept both.
+            let as_bool = |v: Option<&str>| {
+                matches!(
+                    v.map(str::to_ascii_lowercase).as_deref(),
+                    Some("t") | Some("true") | Some("1")
+                )
+            };
+            let primary_key = as_bool(row.get(5).and_then(|v| v.as_deref()));
+            // Primary key columns are implicitly NOT NULL in PostgreSQL even
+            // when `attnotnull` was not set explicitly (e.g. some domains).
+            let nullable = if primary_key {
+                false
+            } else {
+                as_bool(row[4].as_deref())
+            };
             tables[idx].columns.push(ColumnInfo {
                 name: row[2].clone().unwrap_or_default(),
                 data_type: row[3].clone().unwrap_or_else(|| "any".to_string()),
                 nullable,
-                primary_key: false,
+                primary_key,
             });
         }
     }
@@ -288,59 +315,62 @@ pub async fn load_schema(session: &PostgresSession) -> Result<Schema, String> {
 }
 
 async fn execute_pg_statement(client: &Client, stmt: &str) -> Result<QueryResult, String> {
-    let stream = client
-        .simple_query_raw(stmt)
-        .await
-        .map_err(|e| format_pg_error(&e))?;
-    futures_util::pin_mut!(stream);
-    let mut columns: Vec<String> = Vec::new();
-    let mut rows: Vec<Vec<Cell>> = Vec::new();
-    let mut affected: u64 = 0;
-    let mut truncated = false;
-    let mut used_bytes = 0usize;
+    // The stream lives inside this block so that leaving it (including via a
+    // truncated result) drops the stream and lets the connection driver drain
+    // the rest of the server response in the background.
+    let (columns, rows, affected, truncated) = {
+        let stream = client
+            .simple_query_raw(stmt)
+            .await
+            .map_err(|e| format_pg_error(&e))?;
+        futures_util::pin_mut!(stream);
+        let mut columns: Vec<String> = Vec::new();
+        let mut rows: Vec<Vec<Cell>> = Vec::new();
+        let mut affected: u64 = 0;
+        let mut truncated = false;
+        let mut used_bytes = 0usize;
 
-    loop {
-        match stream.next().await {
-            Some(Ok(SimpleQueryMessage::RowDescription(cols))) => {
-                columns = cols.iter().map(|c| c.name().to_string()).collect();
-            }
-            Some(Ok(SimpleQueryMessage::Row(row))) => {
-                if rows.len() >= MAX_RESULT_ROWS {
-                    truncated = true;
-                    break;
+        loop {
+            match stream.next().await {
+                Some(Ok(SimpleQueryMessage::RowDescription(cols))) => {
+                    columns = cols.iter().map(|c| c.name().to_string()).collect();
                 }
-                if columns.is_empty() {
-                    columns = row.columns().iter().map(|c| c.name().to_string()).collect();
-                }
-                let mut cells = Vec::with_capacity(row.len());
-                for i in 0..row.len() {
-                    match row.try_get(i) {
-                        Ok(Some(value)) => cells.push(cell_from_pg_text(value)),
-                        Ok(None) => cells.push(Cell::null()),
-                        Err(e) => {
-                            return Err(format!("PostgreSQL could not decode a value: {e}"));
+                Some(Ok(SimpleQueryMessage::Row(row))) => {
+                    if rows.len() >= MAX_RESULT_ROWS {
+                        truncated = true;
+                        break;
+                    }
+                    if columns.is_empty() {
+                        columns = row.columns().iter().map(|c| c.name().to_string()).collect();
+                    }
+                    let mut cells = Vec::with_capacity(row.len());
+                    for i in 0..row.len() {
+                        match row.try_get(i) {
+                            Ok(Some(value)) => cells.push(cell_from_pg_text(value)),
+                            Ok(None) => cells.push(Cell::null()),
+                            Err(e) => {
+                                return Err(format!("PostgreSQL could not decode a value: {e}"));
+                            }
                         }
                     }
+                    let row_bytes: usize = cells.iter().map(|c| c.text.len()).sum();
+                    if used_bytes.saturating_add(row_bytes) > MAX_RESULT_BYTES {
+                        truncated = true;
+                        break;
+                    }
+                    used_bytes += row_bytes;
+                    rows.push(cells);
                 }
-                let row_bytes: usize = cells.iter().map(|c| c.text.len()).sum();
-                if used_bytes.saturating_add(row_bytes) > MAX_RESULT_BYTES {
-                    truncated = true;
-                    break;
+                Some(Ok(SimpleQueryMessage::CommandComplete(n))) => {
+                    affected = n;
                 }
-                used_bytes += row_bytes;
-                rows.push(cells);
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return Err(format_pg_error(&e)),
+                None => break,
             }
-            Some(Ok(SimpleQueryMessage::CommandComplete(n))) => {
-                affected = n;
-            }
-            Some(Ok(_)) => {}
-            Some(Err(e)) => return Err(format_pg_error(&e)),
-            None => break,
         }
-    }
-    // Dropping a truncated stream lets the connection driver drain the rest of
-    // the server response in the background, so the session remains usable.
-    drop(stream);
+        (columns, rows, affected, truncated)
+    };
 
     let preview = compact_preview(stmt, 120);
     if columns.is_empty() {

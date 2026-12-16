@@ -8,9 +8,9 @@ use ratatui::text::{Line, Span};
 
 use super::grid::{self, GridKind, GridSpec};
 use super::{
-    C_ACCENT, C_AMBER, C_BG, C_CYAN, C_ERROR_BG, C_FAINT, C_MUTED, C_PANEL, C_PURPLE, C_SELECT,
-    C_SURFACE_HI, C_TEXT, Painter, bold, draw_input, empty_state, fill_spaces, panel_block, pill,
-    put, put_raw, spinner,
+    C_ACCENT, C_AMBER, C_BG, C_CYAN, C_DARK, C_ERROR_BG, C_FAINT, C_MUTED, C_PANEL, C_PURPLE,
+    C_SELECT, C_SURFACE_HI, C_TEXT, Painter, bold, draw_input, empty_state, fill_spaces,
+    panel_block, pill, put, put_raw, spinner,
 };
 use crate::app::{App, Focus, Hit, HitZone, LayoutInfo};
 use crate::db::TableKind;
@@ -39,10 +39,20 @@ pub fn draw_data(
     draw_data_tabs(frame, app, tabs_area, hits);
 
     let tab = &app.data_tabs[active_idx];
-    let focused = matches!(app.focus, Focus::DataGrid | Focus::DataFilter);
+    let focused = matches!(
+        app.focus,
+        Focus::DataGrid | Focus::DataFilter | Focus::DataEdit
+    );
     let (table_icon, table_icon_color) = match tab.table.kind {
         TableKind::Table => ("▦", C_CYAN),
         TableKind::View => ("◇", C_PURPLE),
+    };
+    let editable =
+        tab.table.kind == TableKind::Table && tab.table.columns.iter().any(|c| c.primary_key);
+    let kind_note = if editable {
+        format!("  {} ", tab.table.kind.label())
+    } else {
+        format!("  {} · read-only ", tab.table.kind.label())
     };
     let left_title = Line::from(vec![
         Span::styled(
@@ -53,11 +63,16 @@ pub fn draw_data(
             tab.table.display_name(),
             Style::default().fg(C_TEXT).add_modifier(bold()),
         ),
-        Span::styled(format!("  {} ", tab.table.kind.label()), Style::default().fg(C_FAINT)),
+        Span::styled(kind_note, Style::default().fg(C_FAINT)),
     ]);
     let pages = tab.total_pages().max(1);
     let right_text = if tab.loading {
-        format!(" {} loading… · page {}/{} ", spinner(app), tab.page + 1, pages)
+        format!(
+            " {} loading… · page {}/{} ",
+            spinner(app),
+            tab.page + 1,
+            pages
+        )
     } else {
         let total = tab
             .total_rows
@@ -77,8 +92,17 @@ pub fn draw_data(
     }
     let [toolbar_area, grid_area] =
         Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+    let editing_active = app.focus == Focus::DataEdit
+        && app
+            .cell_edit
+            .as_ref()
+            .is_some_and(|edit| edit.tab_id == app.data_tabs[active_idx].id);
     if grid_area.height > 0 {
-        draw_data_toolbar(frame, app, active_idx, toolbar_area, hits);
+        if editing_active {
+            draw_cell_edit_bar(frame, app, active_idx, toolbar_area, hits);
+        } else {
+            draw_data_toolbar(frame, app, active_idx, toolbar_area, hits);
+        }
     }
     if grid_area.height == 0 {
         return;
@@ -104,7 +128,15 @@ pub fn draw_data(
                         "Press r to retry. The table may have changed on the server.".to_string()
                     },
                 ];
-                empty_state(buf, rect, "✕", super::C_RED, "Could not load rows", &lines, "");
+                empty_state(
+                    buf,
+                    rect,
+                    "✕",
+                    super::C_RED,
+                    "Could not load rows",
+                    &lines,
+                    "",
+                );
             }),
             grid_area,
         );
@@ -123,7 +155,7 @@ pub fn draw_data(
     frame.render_widget(
         Painter(|buf: &mut Buffer, rect: Rect| {
             let tab = &mut app.data_tabs[active_idx];
-            let focused = app.focus == Focus::DataGrid;
+            let focused = matches!(app.focus, Focus::DataGrid | Focus::DataEdit);
             let start_row = tab
                 .page
                 .saturating_mul(tab.page_size as u64)
@@ -163,7 +195,10 @@ fn draw_data_empty(frame: &mut Frame, app: &mut App, area: Rect, layout: &mut La
     let block = panel_block(
         Line::from(vec![
             Span::styled(" ▦ ", Style::default().fg(C_CYAN).add_modifier(bold())),
-            Span::styled("Data Browser ", Style::default().fg(C_TEXT).add_modifier(bold())),
+            Span::styled(
+                "Data Browser ",
+                Style::default().fg(C_TEXT).add_modifier(bold()),
+            ),
         ]),
         Some(Line::from(Span::styled(
             " read-only row browser ",
@@ -241,7 +276,9 @@ fn draw_data_tabs(frame: &mut Frame, app: &App, area: Rect, hits: &mut Vec<HitZo
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let active = app.active_data_tab.min(app.data_tabs.len().saturating_sub(1));
+    let active = app
+        .active_data_tab
+        .min(app.data_tabs.len().saturating_sub(1));
     // Compute tab widths so the active tab stays visible even with many tabs.
     let mut widths: Vec<u16> = Vec::with_capacity(app.data_tabs.len());
     let mut labels: Vec<String> = Vec::with_capacity(app.data_tabs.len());
@@ -270,7 +307,7 @@ fn draw_data_tabs(frame: &mut Frame, app: &App, area: Rect, hits: &mut Vec<HitZo
             fill_spaces(buf, area, Style::default().bg(C_BG));
             let mut x = area.x;
             let end = area.right();
-            for idx in start..app.data_tabs.len() {
+            for (idx, label_src) in labels.iter().enumerate().skip(start) {
                 if x >= end {
                     break;
                 }
@@ -286,10 +323,17 @@ fn draw_data_tabs(frame: &mut Frame, app: &App, area: Rect, hits: &mut Vec<HitZo
                 if max_label_w < 6 {
                     break;
                 }
-                let label = fit(&labels[idx], max_label_w.saturating_sub(2) as usize);
+                let label = fit(label_src, max_label_w.saturating_sub(2) as usize);
                 let label_w = display_width(&label) as u16 + 2;
-                let Some(r) = pill(buf, x, area.y, end.saturating_sub(3), &label, text_style, bg)
-                else {
+                let Some(r) = pill(
+                    buf,
+                    x,
+                    area.y,
+                    end.saturating_sub(3),
+                    &label,
+                    text_style,
+                    bg,
+                ) else {
                     break;
                 };
                 hits.push(HitZone {
@@ -312,6 +356,156 @@ fn draw_data_tabs(frame: &mut Frame, app: &App, area: Rect, hits: &mut Vec<HitZo
                 });
                 x = close_rect.right() + 1;
             }
+        }),
+        area,
+    );
+}
+
+/// Replace the filter toolbar with an inline edit bar while a cell is being
+/// edited: label, draft input (or NULL indicator), NULL toggle, Cancel, Save.
+fn draw_cell_edit_bar(
+    frame: &mut Frame,
+    app: &App,
+    idx: usize,
+    area: Rect,
+    hits: &mut Vec<HitZone>,
+) {
+    if area.width < 12 || area.height == 0 {
+        return;
+    }
+    let Some(edit) = app.cell_edit.as_ref() else {
+        return;
+    };
+    let Some(tab) = app.data_tabs.get(idx) else {
+        return;
+    };
+    let col_name = tab.columns.get(edit.col).map(|s| s.as_str()).unwrap_or("?");
+    let abs_row = tab.page.saturating_mul(tab.page_size as u64) + edit.row as u64 + 1;
+    frame.render_widget(
+        Painter(|buf: &mut Buffer, area: Rect| {
+            let y = area.y;
+            let x = area.x;
+            let end = area.right();
+            let bg = C_SELECT;
+            fill_spaces(buf, area, Style::default().bg(bg).fg(C_TEXT));
+
+            // Right-aligned buttons: [NULL] [Cancel] [Save]  (6 + 1 + 8 + 1 + 6 = 22)
+            let buttons_w: u16 = 22;
+            let buttons_x = end.saturating_sub(buttons_w);
+            if area.width >= buttons_w + 6 {
+                if let Some(r) = pill(
+                    buf,
+                    buttons_x,
+                    y,
+                    end,
+                    "NULL",
+                    if edit.set_null {
+                        Style::default().fg(C_DARK).add_modifier(bold())
+                    } else {
+                        Style::default().fg(C_MUTED)
+                    },
+                    if edit.set_null { C_AMBER } else { C_SURFACE_HI },
+                ) {
+                    hits.push(HitZone {
+                        rect: r,
+                        hit: Hit::CellEditNull,
+                    });
+                }
+                if let Some(r) = pill(
+                    buf,
+                    buttons_x + 7,
+                    y,
+                    end,
+                    "Cancel",
+                    Style::default().fg(C_TEXT),
+                    C_SURFACE_HI,
+                ) {
+                    hits.push(HitZone {
+                        rect: r,
+                        hit: Hit::CellEditCancel,
+                    });
+                }
+                if let Some(r) = pill(
+                    buf,
+                    buttons_x + 16,
+                    y,
+                    end,
+                    "Save",
+                    Style::default().fg(C_DARK).add_modifier(bold()),
+                    C_ACCENT,
+                ) {
+                    hits.push(HitZone {
+                        rect: r,
+                        hit: Hit::CellEditSave,
+                    });
+                }
+            }
+
+            let left_end = buttons_x.saturating_sub(1);
+            let left_w = left_end.saturating_sub(x);
+            if left_w < 4 {
+                return;
+            }
+            let (input_x, input_w) = if left_w >= 28 {
+                put_raw(
+                    buf,
+                    x,
+                    y,
+                    1,
+                    "✎",
+                    Style::default().fg(C_ACCENT).bg(bg).add_modifier(bold()),
+                );
+                let label = fit(&format!("{col_name} R{abs_row}"), 11);
+                put_raw(
+                    buf,
+                    x + 2,
+                    y,
+                    11,
+                    &label,
+                    Style::default().fg(C_ACCENT).bg(bg).add_modifier(bold()),
+                );
+                let ix = x + 14;
+                (ix, left_end.saturating_sub(ix))
+            } else {
+                (x, left_w)
+            };
+            if input_w < 3 {
+                return;
+            }
+            let input_rect = Rect::new(input_x, y, input_w, 1);
+            let input_bg = Color::Rgb(7, 11, 18);
+            if edit.set_null {
+                fill_spaces(buf, input_rect, Style::default().bg(input_bg));
+                let msg = fit(
+                    "NULL — press F8 to type a value",
+                    input_w.saturating_sub(2) as usize,
+                );
+                put_raw(
+                    buf,
+                    input_x + 1,
+                    y,
+                    input_w.saturating_sub(2),
+                    &msg,
+                    Style::default()
+                        .fg(C_AMBER)
+                        .bg(input_bg)
+                        .add_modifier(bold()),
+                );
+            } else {
+                draw_input(
+                    buf,
+                    input_rect,
+                    &edit.input,
+                    true,
+                    "new value",
+                    C_TEXT,
+                    input_bg,
+                );
+            }
+            hits.push(HitZone {
+                rect: input_rect,
+                hit: Hit::CellEditFocus,
+            });
         }),
         area,
     );
@@ -346,7 +540,10 @@ fn draw_data_toolbar(
             };
             if let Some(r) = pill(buf, x, y, end, "‹ Prev", prev_style, C_SURFACE_HI) {
                 if can_prev {
-                    hits.push(HitZone { rect: r, hit: Hit::DataPrevPage });
+                    hits.push(HitZone {
+                        rect: r,
+                        hit: Hit::DataPrevPage,
+                    });
                 }
                 x = r.right() + 1;
             }
@@ -357,7 +554,10 @@ fn draw_data_toolbar(
             };
             if let Some(r) = pill(buf, x, y, end, "Next ›", next_style, C_SURFACE_HI) {
                 if can_next {
-                    hits.push(HitZone { rect: r, hit: Hit::DataNextPage });
+                    hits.push(HitZone {
+                        rect: r,
+                        hit: Hit::DataNextPage,
+                    });
                 }
                 x = r.right() + 1;
             }
@@ -386,7 +586,10 @@ fn draw_data_toolbar(
                 },
                 C_SURFACE_HI,
             ) {
-                hits.push(HitZone { rect: r, hit: Hit::DataRefresh });
+                hits.push(HitZone {
+                    rect: r,
+                    hit: Hit::DataRefresh,
+                });
                 x = r.right() + 1;
             }
             let has_clear = !tab.filter_input.is_empty() || !tab.filter_applied.is_empty();
@@ -400,9 +603,15 @@ fn draw_data_toolbar(
                     y,
                     1,
                     "×",
-                    Style::default().fg(C_MUTED).bg(C_SURFACE_HI).add_modifier(bold()),
+                    Style::default()
+                        .fg(C_MUTED)
+                        .bg(C_SURFACE_HI)
+                        .add_modifier(bold()),
                 );
-                hits.push(HitZone { rect: clear_rect, hit: Hit::DataClearFilter });
+                hits.push(HitZone {
+                    rect: clear_rect,
+                    hit: Hit::DataClearFilter,
+                });
                 filter_end = end - 4;
             }
             if filter_end > x + 4 {
@@ -420,7 +629,11 @@ fn draw_data_toolbar(
                     1,
                     "▌",
                     Style::default()
-                        .fg(if focus_filter { C_ACCENT } else { super::C_BORDER })
+                        .fg(if focus_filter {
+                            C_ACCENT
+                        } else {
+                            super::C_BORDER
+                        })
                         .bg(C_PANEL),
                 );
                 draw_input(
@@ -432,7 +645,10 @@ fn draw_data_toolbar(
                     C_TEXT,
                     bg,
                 );
-                hits.push(HitZone { rect, hit: Hit::DataFilterField });
+                hits.push(HitZone {
+                    rect,
+                    hit: Hit::DataFilterField,
+                });
             }
         }),
         area,

@@ -9,9 +9,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use super::{
-    C_ACCENT, C_AMBER, C_BORDER, C_DARK, C_ERROR_BG, C_FAINT, C_MUTED, C_PANEL, C_PURPLE,
-    C_RED, C_SELECT, C_SURFACE, C_SURFACE_HI, C_TEXT, Painter, bold, draw_input, fill_spaces,
-    panel_block, pill, put, put_raw, set_bg, spinner,
+    C_ACCENT, C_AMBER, C_BORDER, C_DARK, C_ERROR_BG, C_FAINT, C_MUTED, C_PANEL, C_PURPLE, C_RED,
+    C_SELECT, C_SURFACE, C_SURFACE_HI, C_TEXT, Painter, bold, draw_input, fill_spaces, panel_block,
+    pill, put, put_raw, set_bg, spinner,
 };
 use crate::ai::AiAction;
 use crate::app::{App, Focus, Hit, HitZone, LayoutInfo};
@@ -39,7 +39,10 @@ pub fn draw_ai(
     let running = app.ai.running;
 
     let left = Line::from(vec![
-        Span::styled(" ✦ AI Assistant ", Style::default().fg(C_PURPLE).add_modifier(bold())),
+        Span::styled(
+            " ✦ AI Assistant ",
+            Style::default().fg(C_PURPLE).add_modifier(bold()),
+        ),
         Span::styled(format!("· {tool_name} "), Style::default().fg(C_FAINT)),
     ]);
     let right = Line::from(Span::styled(
@@ -243,7 +246,7 @@ pub fn draw_ai(
                     };
                     let wrapped: Vec<Line<'static>> = wrap_text(shown, text_rect.width as usize)
                         .into_iter()
-                        .map(|l| Line::from(l))
+                        .map(Line::from)
                         .collect();
                     let para = Paragraph::new(wrapped)
                         .style(Style::default().fg(text_fg).bg(C_PANEL))
@@ -336,8 +339,8 @@ pub fn draw_ai(
                         });
                         bx = r.right();
                     }
-                } else if output_len > 0 {
-                    if let Some(r) = pill(
+                } else if output_len > 0
+                    && let Some(r) = pill(
                         buf,
                         bx,
                         btn_y,
@@ -352,7 +355,6 @@ pub fn draw_ai(
                         });
                         bx = r.right();
                     }
-                }
                 // Send button / hint on the right.
                 let send_style = if prompt_focused {
                     (Style::default().fg(C_DARK).add_modifier(bold()), C_ACCENT)
@@ -361,7 +363,7 @@ pub fn draw_ai(
                 };
                 let send_label = if app.ai.running { "Send" } else { "Send ↵" };
                 let sw = crate::text::display_width(send_label) as u16 + 2;
-                if end.saturating_sub(bx) >= sw + 1 {
+                if end.saturating_sub(bx) > sw {
                     let sx = end - sw;
                     if let Some(r) = pill(buf, sx, btn_y, end, send_label, send_style.0, send_style.1) {
                         hits.push(HitZone {
@@ -381,4 +383,3 @@ fn render_paragraph(buf: &mut Buffer, para: Paragraph<'_>, rect: Rect) {
     use ratatui::widgets::Widget;
     Widget::render(para, rect, buf);
 }
-

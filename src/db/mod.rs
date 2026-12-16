@@ -7,7 +7,7 @@ pub mod sqlite;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::sql::{qualified_table, quote_ident, trim_trailing_semicolon};
+use crate::sql::{pg_text_literal, qualified_table, quote_ident, trim_trailing_semicolon};
 use crate::vault::{ConnectionConfig, DbKind};
 
 /// A single result grid is capped so a careless `SELECT *` cannot exhaust memory.
@@ -115,7 +115,7 @@ impl QueryResult {
 
     pub fn affected_text(&self) -> String {
         match self.rows_affected {
-            Some(n) if n == 1 => "1 row affected".to_string(),
+            Some(1) => "1 row affected".to_string(),
             Some(n) => format!("{n} rows affected"),
             None => String::new(),
         }
@@ -229,8 +229,7 @@ impl Schema {
     /// contains object definitions only — never connection secrets or rows.
     pub fn describe_for_ai(&self, max_chars: usize) -> String {
         let mut out = String::new();
-        let mut shown = 0usize;
-        for table in &self.tables {
+        for (shown, table) in self.tables.iter().enumerate() {
             let mut block = String::new();
             match table.kind {
                 TableKind::Table => block.push_str("TABLE "),
@@ -261,11 +260,12 @@ impl Schema {
             block.push_str(")\n");
             if out.chars().count() + block.chars().count() > max_chars {
                 let remaining = self.tables.len().saturating_sub(shown);
-                out.push_str(&format!("-- ... and {remaining} more objects (truncated)\n"));
+                out.push_str(&format!(
+                    "-- ... and {remaining} more objects (truncated)\n"
+                ));
                 break;
             }
             out.push_str(&block);
-            shown += 1;
         }
         if out.is_empty() {
             out.push_str("-- No tables or views found (or schema not loaded yet).\n");
@@ -317,11 +317,141 @@ impl Session {
                 elapsed_ms: started.elapsed().as_millis() as u64,
             };
         }
-        let outcome = match self {
+
+        match self {
             Self::Sqlite(s) => sqlite::execute_script(s, &statements, started).await,
             Self::Postgres(p) => postgres::execute_script(p, &statements, started).await,
+        }
+    }
+
+    /// Update exactly one cell of one row. The row is identified by *all*
+    /// primary-key columns from the loaded page; views, tables without a
+    /// primary key, and rows with BLOB/NULL primary keys are refused. SQLite
+    /// uses bound parameters; PostgreSQL uses safely escaped `E'...'` literals
+    /// with quoted identifiers and verifies that exactly one row matched.
+    pub async fn update_cell(
+        &self,
+        table: &TableInfo,
+        row_columns: &[String],
+        row: &[Cell],
+        target_column: &str,
+        new_value: Option<&str>,
+    ) -> Result<(), String> {
+        if table.kind != TableKind::Table {
+            return Err(
+                "Views are read-only. Edit the underlying table with SQL instead.".to_string(),
+            );
+        }
+        let pk_cols: Vec<&ColumnInfo> = table.columns.iter().filter(|c| c.primary_key).collect();
+        if pk_cols.is_empty() {
+            return Err(
+                "This table has no primary key; inline editing is disabled for safety. Use SQL instead."
+                    .to_string(),
+            );
+        }
+        if !table.columns.iter().any(|c| c.name == target_column) {
+            return Err(format!(
+                "Column \"{target_column}\" is not part of the table schema. Refresh the page and try again."
+            ));
+        }
+        let Some(target_idx) = row_columns.iter().position(|c| c == target_column) else {
+            return Err(format!(
+                "Column \"{target_column}\" is missing from the current rows. Refresh the page and try again."
+            ));
         };
-        outcome
+        if target_idx >= row.len() {
+            return Err("Row data is incomplete. Refresh the page and try again.".to_string());
+        }
+        let mut pk_indexes = Vec::with_capacity(pk_cols.len());
+        for pk in &pk_cols {
+            let Some(idx) = row_columns.iter().position(|c| c == &pk.name) else {
+                return Err(format!(
+                    "Primary key column \"{}\" is missing from the current rows; refresh and try again.",
+                    pk.name
+                ));
+            };
+            let Some(cell) = row.get(idx) else {
+                return Err(format!(
+                    "Row data for primary key \"{}\" is missing; refresh and try again.",
+                    pk.name
+                ));
+            };
+            if cell.is_null() {
+                return Err(format!(
+                    "Primary key column \"{}\" is NULL in this row; edit it with SQL instead.",
+                    pk.name
+                ));
+            }
+            if cell.kind == CellKind::Blob {
+                return Err(format!(
+                    "Primary key column \"{}\" holds a BLOB value; inline editing is not supported for this row. Use SQL instead.",
+                    pk.name
+                ));
+            }
+            pk_indexes.push(idx);
+        }
+        if let Some(value) = new_value
+            && value.contains('\0')
+        {
+            return Err("NUL bytes are not supported in inline cell edits.".to_string());
+        }
+        match self {
+            Self::Sqlite(s) => {
+                sqlite::update_cell(s, table, &pk_cols, row_columns, row, target_idx, new_value)
+                    .await
+            }
+            Self::Postgres(_) => {
+                let qual = table.qualified();
+                let set_expr = match new_value {
+                    None => "NULL".to_string(),
+                    Some(value) => pg_text_literal(value),
+                };
+                // Bind WHERE conditions to the snapshot values of every
+                // primary-key column. Using IS NOT DISTINCT FROM would also
+                // match NULLs, but PK NULLs were rejected above.
+                let mut conditions = Vec::with_capacity(pk_cols.len());
+                for (pk, &idx) in pk_cols.iter().zip(pk_indexes.iter()) {
+                    let cell = &row[idx];
+                    if cell.is_null() {
+                        return Err(format!(
+                            "Primary key column \"{}\" is NULL in this row; edit it with SQL instead.",
+                            pk.name
+                        ));
+                    }
+                    conditions.push(format!(
+                        "{} = {}",
+                        quote_ident(&pk.name),
+                        pg_text_literal(cell.raw())
+                    ));
+                }
+                let sql = format!(
+                    "UPDATE {qual} SET {} = {set_expr} WHERE {}",
+                    quote_ident(target_column),
+                    conditions.join(" AND ")
+                );
+                let outcome = self.execute(&sql).await;
+                if let Some(err) = outcome.error {
+                    return Err(err.message);
+                }
+                let affected = outcome
+                    .results
+                    .first()
+                    .and_then(|result| result.rows_affected);
+                match affected {
+                    Some(1) => Ok(()),
+                    Some(0) => Err(
+                        "No row was updated — it may have been deleted or its primary key changed since this page loaded. Refresh and try again."
+                            .to_string(),
+                    ),
+                    Some(n) => Err(format!(
+                        "Refused to update: the statement matched {n} rows (expected 1). Refresh and try again."
+                    )),
+                    None => Err(
+                        "Unexpected database response while updating the cell.".to_string()
+                    ),
+                }
+            }
+        }
     }
 
     pub async fn load_table_data(
@@ -399,9 +529,8 @@ pub fn build_table_queries(
         None => String::new(),
     };
     let count_sql = format!("SELECT COUNT(*) FROM {qual}{where_clause}");
-    let data_sql = format!(
-        "SELECT * FROM {qual}{where_clause}{order} LIMIT {limit} OFFSET {offset}"
-    );
+    let data_sql =
+        format!("SELECT * FROM {qual}{where_clause}{order} LIMIT {limit} OFFSET {offset}");
     (count_sql, data_sql)
 }
 
@@ -420,12 +549,11 @@ pub fn cell_from_pg_text(s: &str) -> Cell {
         if t.parse::<i64>().is_ok() {
             return Cell::number(s);
         }
-        if let Ok(f) = t.parse::<f64>() {
-            if t.contains('.') || t.contains('e') || t.contains('E') {
-                if f.is_finite() {
-                    return Cell::number(s);
-                }
-            }
+        if let Ok(f) = t.parse::<f64>()
+            && (t.contains('.') || t.contains('e') || t.contains('E'))
+            && f.is_finite()
+        {
+            return Cell::number(s);
         }
     }
     Cell::text(s)

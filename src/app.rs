@@ -11,19 +11,19 @@ use ratatui::crossterm::event::{
 use ratatui::layout::Rect;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::ai::{self, AiAction, AiResult, AiUpdate, PromptContext, ToolKind, ToolInfo};
+use crate::ai::{self, AiAction, AiResult, AiUpdate, PromptContext, ToolInfo, ToolKind};
 use crate::backup::{self, BackupOutcome, BackupRequest};
-use crate::db::{self, Cell, PAGE_SIZE, QueryOutcome, Schema, Session, TableInfo};
+use crate::db::{self, Cell, QueryOutcome, Schema, Session, TableInfo};
 use crate::editor::{Input, TextEditor};
 use crate::forms::{
     BackupField, BackupForm, Command, ConfirmAction, ConfirmDialog, ConnField, ConnectionForm,
     ContextItem, ContextMenu, HelpState, HistoryModal, MessageDialog, PaletteItem, PaletteState,
-    RecordModal, ScheduleKind, SnippetForm,
+    RecordModal, ScheduleKind, SettingsField, SettingsForm, SnippetForm,
 };
 use crate::text::format_duration_ms;
 use crate::vault::{
-    self, BackupFormat, BackupJob, DbKind, HistoryEntry, RunStatus, SslMode, VaultData,
-    VaultSession,
+    self, BackupFormat, BackupJob, ConnectionConfig, DbKind, HistoryEntry, RunStatus, SslMode,
+    VaultData, VaultSession,
 };
 
 // ---------------------------------------------------------------------------
@@ -37,6 +37,9 @@ pub enum NavTab {
     Backups,
 }
 
+/// Maximum size of an inline-edited cell value (bytes).
+pub const MAX_CELL_EDIT_BYTES: usize = 100_000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
     Sidebar,
@@ -44,6 +47,8 @@ pub enum Focus {
     Results,
     DataGrid,
     DataFilter,
+    /// Inline cell editor is active in the Data browser (`cell_edit` holds state).
+    DataEdit,
     Backups,
     AiPrompt,
 }
@@ -100,7 +105,7 @@ pub struct DataTab {
 impl DataTab {
     pub fn total_pages(&self) -> u64 {
         match self.total_rows {
-            Some(total) if total > 0 => (total + self.page_size as u64 - 1) / self.page_size as u64,
+            Some(total) if total > 0 => total.div_ceil(self.page_size as u64),
             _ => 1,
         }
     }
@@ -158,11 +163,12 @@ impl AiState {
     }
 }
 
-fn pick_tool_index(tools: &[ToolInfo], current: Option<ToolKind>, preferred: Option<&str>) -> usize {
-    let candidates = [
-        current,
-        preferred.and_then(ToolKind::from_key),
-    ];
+fn pick_tool_index(
+    tools: &[ToolInfo],
+    current: Option<ToolKind>,
+    preferred: Option<&str>,
+) -> usize {
+    let candidates = [current, preferred.and_then(ToolKind::from_key)];
     for kind in candidates.into_iter().flatten() {
         if let Some(pos) = tools.iter().position(|t| t.kind == kind && t.available()) {
             return pos;
@@ -237,6 +243,13 @@ pub enum Hit {
     FormEnabled(bool),
     FormConnPrev,
     FormConnNext,
+    SettingsToggle(usize),
+    SettingsTool(ToolKind),
+    SettingsPage(usize),
+    CellEditSave,
+    CellEditCancel,
+    CellEditNull,
+    CellEditFocus,
     PaletteItem(usize),
     ContextItem(usize),
     ConfirmYes,
@@ -275,6 +288,7 @@ pub enum Overlay {
     ConnectionForm(ConnectionForm),
     SnippetForm(SnippetForm),
     BackupForm(BackupForm),
+    Settings(SettingsForm),
     Confirm(ConfirmDialog),
     Message(MessageDialog),
     Palette(PaletteState),
@@ -282,6 +296,34 @@ pub enum Overlay {
     Record(RecordModal),
     History(HistoryModal),
     Context(ContextMenu),
+}
+
+/// State for editing one cell inline in the Data browser. Nothing is written
+/// to the database until the user presses Enter or clicks Save.
+pub struct CellEditState {
+    pub tab_id: u64,
+    pub row: usize,
+    pub col: usize,
+    pub input: Input,
+    /// When true the new value is SQL NULL (the typed draft is kept so toggling
+    /// back restores it).
+    pub set_null: bool,
+    /// Cell contents when editing started; used for change detection and to
+    /// refuse committing if the grid was reloaded underneath us.
+    pub original: Cell,
+}
+
+impl Clone for CellEditState {
+    fn clone(&self) -> Self {
+        Self {
+            tab_id: self.tab_id,
+            row: self.row,
+            col: self.col,
+            input: self.input.clone(),
+            set_null: self.set_null,
+            original: self.original.clone(),
+        }
+    }
 }
 
 pub enum LockedUi {
@@ -314,8 +356,14 @@ pub struct BackupLogEntry {
 
 pub enum AppEvent {
     Term(ratatui::crossterm::event::Event),
-    Connected { token: u64, result: Result<Session, String> },
-    SchemaLoaded { token: u64, result: Result<Schema, String> },
+    Connected {
+        token: u64,
+        result: Result<Session, String>,
+    },
+    SchemaLoaded {
+        token: u64,
+        result: Result<Schema, String>,
+    },
     QueryDone {
         token: u64,
         outcome: QueryOutcome,
@@ -323,11 +371,38 @@ pub enum AppEvent {
         conn_name: String,
         conn_kind: DbKind,
     },
-    TableDataDone { token: u64, tab_id: u64, result: Result<db::TableData, String> },
-    ConnectionTested { token: u64, result: Result<String, String> },
-    BackupDone { job_id: String, outcome: BackupOutcome },
-    AiChunk { run_id: u64, text: String },
-    AiDone { run_id: u64, result: AiResult },
+    TableDataDone {
+        token: u64,
+        tab_id: u64,
+        result: Result<db::TableData, String>,
+    },
+    ConnectionTested {
+        token: u64,
+        result: Result<String, String>,
+    },
+    BackupDone {
+        job_id: String,
+        outcome: BackupOutcome,
+    },
+    CellUpdateDone {
+        token: u64,
+        tab_id: u64,
+        column: String,
+        row_index: usize,
+        col_index: usize,
+        original: Cell,
+        new_text: String,
+        set_null: bool,
+        result: Result<(), String>,
+    },
+    AiChunk {
+        run_id: u64,
+        text: String,
+    },
+    AiDone {
+        run_id: u64,
+        result: AiResult,
+    },
     Tick,
 }
 
@@ -345,6 +420,9 @@ pub struct App {
     pub vault: Option<VaultSession>,
     pub data: VaultData,
     pub locked: Option<LockedUi>,
+    /// Kept while the "create new SQLite database" confirmation is open so
+    /// cancelling restores the filled form untouched.
+    pub pending_connection_form: Option<ConnectionForm>,
 
     pub now: i64,
     pub nav: NavTab,
@@ -386,6 +464,10 @@ pub struct App {
     // data workspace
     pub data_tabs: Vec<DataTab>,
     pub active_data_tab: usize,
+    /// Active inline cell edit in the Data browser, if any.
+    pub cell_edit: Option<CellEditState>,
+    /// Number of cell UPDATEs currently being saved in the background.
+    pub pending_cell_updates: usize,
 
     // backups
     pub jobs_sel: usize,
@@ -429,6 +511,7 @@ impl App {
             vault: None,
             data: VaultData::default(),
             locked: Some(locked),
+            pending_connection_form: None,
             now: now_ts(),
             nav: NavTab::Query,
             focus: Focus::Editor,
@@ -461,6 +544,8 @@ impl App {
             last_query_error: None,
             data_tabs: Vec::new(),
             active_data_tab: 0,
+            cell_edit: None,
+            pending_cell_updates: 0,
             jobs_sel: 0,
             jobs_scroll: 0,
             running_jobs: HashSet::new(),
@@ -583,7 +668,9 @@ impl App {
                         self.editor = TextEditor::new();
                         self.ai = AiState::new(None);
                         self.sync_sidebar_selections();
-                        self.toast_success("Encrypted vault created. Add a connection to get started.");
+                        self.toast_success(
+                            "Encrypted vault created. Add a connection to get started.",
+                        );
                     }
                     Err(e) => {
                         if let Some(LockedUi::Setup { error, .. }) = self.locked.as_mut() {
@@ -651,6 +738,10 @@ impl App {
             self.toast_warn("Backups are running — wait for them to finish before locking.");
             return;
         }
+        if self.pending_cell_updates > 0 {
+            self.toast_warn("A cell update is still being saved — try locking again in a moment.");
+            return;
+        }
         self.persist();
         if let Some(cancel) = self.ai.cancel.take() {
             let _ = cancel.send(());
@@ -665,6 +756,8 @@ impl App {
         self.backup_logs.clear();
         self.running_jobs.clear();
         self.overlay = None;
+        self.pending_connection_form = None;
+        self.cell_edit = None;
         self.toast = None;
         self.pending_clipboard = None;
         self.last_click = None;
@@ -700,6 +793,8 @@ impl App {
         self.last_query_error = None;
         self.sidebar_obj_sel = 0;
         self.sidebar_obj_scroll = 0;
+        self.cell_edit = None;
+        self.pending_connection_form = None;
         self.dragging = DragKind::None;
     }
 
@@ -710,17 +805,29 @@ impl App {
         } else {
             self.sidebar_conn_sel = self.sidebar_conn_sel.min(conn_len - 1);
         }
-        if let Some(active) = self.active_conn.as_deref() {
-            if let Some(pos) = self.data.connections.iter().position(|c| c.id == active) {
-                self.sidebar_conn_sel = pos;
-            }
+        if let Some(active) = self.active_conn.as_deref()
+            && let Some(pos) = self.data.connections.iter().position(|c| c.id == active)
+        {
+            self.sidebar_conn_sel = pos;
         }
         let obj_len = self.schema.as_ref().map(|s| s.tables.len()).unwrap_or(0);
-        self.sidebar_obj_sel = if obj_len == 0 { 0 } else { self.sidebar_obj_sel.min(obj_len - 1) };
+        self.sidebar_obj_sel = if obj_len == 0 {
+            0
+        } else {
+            self.sidebar_obj_sel.min(obj_len - 1)
+        };
         let saved_len = self.data.snippets.len();
-        self.sidebar_saved_sel = if saved_len == 0 { 0 } else { self.sidebar_saved_sel.min(saved_len - 1) };
+        self.sidebar_saved_sel = if saved_len == 0 {
+            0
+        } else {
+            self.sidebar_saved_sel.min(saved_len - 1)
+        };
         let job_len = self.data.backup_jobs.len();
-        self.jobs_sel = if job_len == 0 { 0 } else { self.jobs_sel.min(job_len - 1) };
+        self.jobs_sel = if job_len == 0 {
+            0
+        } else {
+            self.jobs_sel.min(job_len - 1)
+        };
     }
 
     pub fn connect_to(&mut self, id: &str, force: bool) {
@@ -731,7 +838,10 @@ impl App {
             self.toast_error("That connection no longer exists.");
             return;
         };
-        if !force && self.active_conn.as_deref() == Some(id) && self.conn_status == ConnStatus::Ready {
+        if !force
+            && self.active_conn.as_deref() == Some(id)
+            && self.conn_status == ConnStatus::Ready
+        {
             self.toast_info(format!("Already connected to {}", cfg.name));
             return;
         }
@@ -746,6 +856,7 @@ impl App {
         if self.focus == Focus::Results
             || self.focus == Focus::DataGrid
             || self.focus == Focus::DataFilter
+            || self.focus == Focus::DataEdit
         {
             self.focus = Focus::Editor;
         }
@@ -771,7 +882,10 @@ impl App {
         if self.nav == NavTab::Data {
             self.nav = NavTab::Query;
         }
-        if matches!(self.focus, Focus::Results | Focus::DataGrid | Focus::DataFilter) {
+        if matches!(
+            self.focus,
+            Focus::Results | Focus::DataGrid | Focus::DataFilter | Focus::DataEdit
+        ) {
             self.focus = Focus::Editor;
         }
         self.persist();
@@ -896,7 +1010,9 @@ impl App {
             .active_conn
             .as_deref()
             .and_then(|id| self.data.connection(id));
-        let conn_name = conn.map(|c| c.name.clone()).unwrap_or_else(|| "database".into());
+        let conn_name = conn
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "database".into());
         let conn_kind = conn.map(|c| c.kind).unwrap_or_else(|| session.kind());
         self.nav = NavTab::Query;
         let token = self.next_token();
@@ -948,7 +1064,12 @@ impl App {
             .any(|kw| sql_upper.contains(kw));
         let editor_unchanged = self.editor.text() == sql;
         let rows: u64 = if outcome.results.iter().any(|r| r.is_tabular()) {
-            outcome.results.iter().filter(|r| r.is_tabular()).map(|r| r.rows.len() as u64).sum()
+            outcome
+                .results
+                .iter()
+                .filter(|r| r.is_tabular())
+                .map(|r| r.rows.len() as u64)
+                .sum()
         } else {
             outcome.results.iter().filter_map(|r| r.rows_affected).sum()
         };
@@ -1008,11 +1129,12 @@ impl App {
     }
 
     fn push_history(&mut self, entry: HistoryEntry) {
-        if let Some(first) = self.data.history.first_mut() {
-            if first.sql == entry.sql && first.connection == entry.connection {
-                *first = entry;
-                return;
-            }
+        if let Some(first) = self.data.history.first_mut()
+            && first.sql == entry.sql
+            && first.connection == entry.connection
+        {
+            *first = entry;
+            return;
         }
         self.data.history.insert(0, entry);
         if self.data.history.len() > 200 {
@@ -1036,7 +1158,10 @@ impl App {
             .iter()
             .find(|s| s.sql.trim() == sql.trim())
             .cloned();
-        self.overlay = Some(Overlay::SnippetForm(SnippetForm::new(sql, existing.as_ref())));
+        self.overlay = Some(Overlay::SnippetForm(SnippetForm::new(
+            sql,
+            existing.as_ref(),
+        )));
     }
 
     fn save_snippet_form(&mut self) {
@@ -1161,11 +1286,11 @@ impl App {
     }
 
     fn handle_connection_tested(&mut self, token: u64, result: Result<String, String>) {
-        if let Some(Overlay::ConnectionForm(f)) = self.overlay.as_mut() {
-            if f.testing == Some(token) {
-                f.testing = None;
-                f.test_result = Some(result);
-            }
+        if let Some(Overlay::ConnectionForm(f)) = self.overlay.as_mut()
+            && f.testing == Some(token)
+        {
+            f.testing = None;
+            f.test_result = Some(result);
         }
     }
 
@@ -1178,8 +1303,8 @@ impl App {
             Some(Overlay::ConnectionForm(f)) => f.validate(&self.data.connections),
             _ => return,
         };
-        let cfg = match result {
-            Ok(cfg) => cfg,
+        let plan = match result {
+            Ok(plan) => plan,
             Err(msg) => {
                 if let Some(Overlay::ConnectionForm(f)) = self.overlay.as_mut() {
                     f.error = Some(msg);
@@ -1187,6 +1312,31 @@ impl App {
                 return;
             }
         };
+        if let Some(path) = plan.create_sqlite.clone() {
+            // First step of the two-step confirmation: keep the filled form,
+            // ask for explicit confirmation (default = Cancel), and create
+            // nothing until the user accepts.
+            let Some(Overlay::ConnectionForm(form)) = self.overlay.take() else {
+                return;
+            };
+            self.pending_connection_form = Some(form);
+            self.overlay = Some(Overlay::Confirm(ConfirmDialog::new(
+                "Create new SQLite database?",
+                format!(
+                    "This file does not exist yet:\n{}\n\nCreate a new, empty SQLite database there and connect to it? Existing files are never overwritten.",
+                    path.display()
+                ),
+                "Create & connect",
+                false,
+                ConfirmAction::CreateSqliteDatabase,
+            )));
+            return;
+        }
+        self.overlay = None;
+        self.apply_connection_plan(plan.config, editing_id);
+    }
+
+    fn apply_connection_plan(&mut self, cfg: ConnectionConfig, editing_id: Option<String>) {
         self.overlay = None;
         let id = cfg.id.clone();
         let name = cfg.name.clone();
@@ -1207,6 +1357,51 @@ impl App {
             }
         } else {
             self.connect_to(&id, false);
+        }
+    }
+
+    fn cancel_pending_connection(&mut self) {
+        if let Some(form) = self.pending_connection_form.take() {
+            self.overlay = Some(Overlay::ConnectionForm(form));
+        }
+    }
+
+    fn confirm_create_sqlite(&mut self) {
+        let Some(form) = self.pending_connection_form.take() else {
+            self.toast_warn("The connection form is no longer available.");
+            return;
+        };
+        let editing_id = form.editing_id.clone();
+        let plan = match form.validate(&self.data.connections) {
+            Ok(plan) => plan,
+            Err(msg) => {
+                let mut form = form;
+                form.error = Some(msg);
+                self.overlay = Some(Overlay::ConnectionForm(form));
+                return;
+            }
+        };
+        match plan.create_sqlite {
+            Some(path) => match db::sqlite::create_database(&path) {
+                Ok(canonical) => {
+                    let mut cfg = plan.config;
+                    cfg.path = canonical.to_string_lossy().into_owned();
+                    self.apply_connection_plan(cfg, editing_id);
+                }
+                Err(msg) => {
+                    // Creation failed (e.g. permission denied): return to the
+                    // form with every field intact and the error visible.
+                    let mut form = form;
+                    form.error = Some(msg);
+                    self.overlay = Some(Overlay::ConnectionForm(form));
+                }
+            },
+            None => {
+                // The file appeared between validation and confirmation (or
+                // this is an edit of a connection whose file was just created
+                // externally): simply open the existing file.
+                self.apply_connection_plan(plan.config, editing_id);
+            }
         }
     }
 
@@ -1260,7 +1455,10 @@ impl App {
             if self.nav == NavTab::Data {
                 self.nav = NavTab::Query;
             }
-            if matches!(self.focus, Focus::Results | Focus::DataGrid | Focus::DataFilter) {
+            if matches!(
+                self.focus,
+                Focus::Results | Focus::DataGrid | Focus::DataFilter | Focus::DataEdit
+            ) {
                 self.focus = Focus::Editor;
             }
         }
@@ -1280,6 +1478,9 @@ impl App {
     // -----------------------------------------------------------------------
 
     pub fn switch_nav(&mut self, tab: NavTab) {
+        if self.cell_edit.is_some() {
+            self.cancel_cell_edit();
+        }
         self.nav = tab;
         self.focus = match tab {
             NavTab::Query => Focus::Editor,
@@ -1289,6 +1490,9 @@ impl App {
     }
 
     pub fn toggle_sidebar_focus(&mut self) {
+        if self.cell_edit.is_some() {
+            self.cancel_cell_edit();
+        }
         if self.focus == Focus::Sidebar {
             self.leave_sidebar();
             return;
@@ -1355,6 +1559,9 @@ impl App {
             self.toast_warn("Connect to a database first.");
             return;
         }
+        if self.cell_edit.is_some() {
+            self.cancel_cell_edit();
+        }
         if !self.data_tabs.is_empty() {
             let key = table.key();
             if let Some(pos) = self.data_tabs.iter().position(|t| t.table.key() == key) {
@@ -1367,6 +1574,7 @@ impl App {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let columns = table.columns.iter().map(|c| c.name.clone()).collect();
+        let page_size = self.data.settings.data_page_size.clamp(10, 1000);
         let tab = DataTab {
             id,
             table,
@@ -1374,7 +1582,7 @@ impl App {
             rows: Vec::new(),
             total_rows: None,
             page: 0,
-            page_size: PAGE_SIZE,
+            page_size,
             filter_input: Input::new(false),
             filter_applied: String::new(),
             sort: None,
@@ -1413,7 +1621,11 @@ impl App {
             tab.error = None;
             let filter = {
                 let f = tab.filter_applied.trim();
-                if f.is_empty() { None } else { Some(f.to_string()) }
+                if f.is_empty() {
+                    None
+                } else {
+                    Some(f.to_string())
+                }
             };
             let sort = tab.sort.clone();
             (
@@ -1436,7 +1648,11 @@ impl App {
                     offset,
                 )
                 .await;
-            let _ = tx.send(AppEvent::TableDataDone { token, tab_id, result });
+            let _ = tx.send(AppEvent::TableDataDone {
+                token,
+                tab_id,
+                result,
+            });
         });
     }
 
@@ -1454,6 +1670,14 @@ impl App {
         };
         if self.data_tabs[idx].token != token {
             return;
+        }
+        if self
+            .cell_edit
+            .as_ref()
+            .is_some_and(|edit| edit.tab_id == tab_id)
+        {
+            self.cancel_cell_edit();
+            self.toast_info("The table was refreshed — the in-progress cell edit was cancelled.");
         }
         let mut reload_for_page = false;
         {
@@ -1477,7 +1701,8 @@ impl App {
                         tab.total_rows = total;
                         tab.cursor.row = tab.cursor.row.min(tab.rows.len().saturating_sub(1));
                         tab.cursor.col = tab.cursor.col.min(tab.columns.len().saturating_sub(1));
-                        tab.cursor.top_row = tab.cursor.top_row.min(tab.rows.len().saturating_sub(1));
+                        tab.cursor.top_row =
+                            tab.cursor.top_row.min(tab.rows.len().saturating_sub(1));
                     }
                 }
                 Err(e) => {
@@ -1615,6 +1840,13 @@ impl App {
     }
 
     fn close_data_tab_by_id(&mut self, id: u64) {
+        if self
+            .cell_edit
+            .as_ref()
+            .is_some_and(|edit| edit.tab_id == id)
+        {
+            self.cancel_cell_edit();
+        }
         let Some(pos) = self.data_tabs.iter().position(|t| t.id == id) else {
             return;
         };
@@ -1664,7 +1896,12 @@ impl App {
             .unwrap_or_default();
         let row_idx = cursor.row.min(res.rows.len() - 1);
         let title = format!("Row {}", row_idx + 1);
-        self.open_record(title, res.columns.clone(), res.rows[row_idx].clone(), cursor.col);
+        self.open_record(
+            title,
+            res.columns.clone(),
+            res.rows[row_idx].clone(),
+            cursor.col,
+        );
     }
 
     fn open_record_from_data(&mut self) {
@@ -1687,6 +1924,337 @@ impl App {
 }
 
 // ---------------------------------------------------------------------------
+// Inline cell editing (Data browser)
+// ---------------------------------------------------------------------------
+
+impl App {
+    /// Begin editing the selected cell in the active Data tab. Refuses views,
+    /// tables without a primary key, BLOB values, and rows/pages still loading.
+    pub fn start_cell_edit(&mut self) {
+        if self.pending_cell_updates > 0 {
+            self.toast_info("Saving the previous cell change — one moment.");
+            return;
+        }
+        if self.data_tabs.is_empty() {
+            return;
+        }
+        self.active_data_tab = self.active_data_tab.min(self.data_tabs.len() - 1);
+        let idx = self.active_data_tab;
+        let tab = &self.data_tabs[idx];
+        if tab.table.kind != crate::db::TableKind::Table {
+            self.toast_warn("Views are read-only — edit the underlying table with SQL.");
+            return;
+        }
+        if !tab.table.columns.iter().any(|c| c.primary_key) {
+            self.toast_warn(
+                "This table has no primary key; inline editing is disabled for safety. Use SQL instead.",
+            );
+            return;
+        }
+        if tab.loading {
+            self.toast_info("Wait for the current page to finish loading before editing.");
+            return;
+        }
+        if tab.rows.is_empty() || tab.columns.is_empty() {
+            self.toast_info("There is no row to edit on this page.");
+            return;
+        }
+        let row = tab.cursor.row.min(tab.rows.len() - 1);
+        let col = tab.cursor.col.min(tab.columns.len() - 1);
+        let Some(original) = tab.rows.get(row).and_then(|r| r.get(col)).cloned() else {
+            self.toast_info("There is no row to edit on this page.");
+            return;
+        };
+        if original.kind == crate::db::CellKind::Blob {
+            self.toast_warn("BLOB values can't be edited inline — use an SQL UPDATE instead.");
+            return;
+        }
+        if !original.is_null() && original.raw().len() > MAX_CELL_EDIT_BYTES {
+            self.toast_warn("This value is too large for inline editing — use SQL instead.");
+            return;
+        }
+        let mut input = Input::new(false).with_limit(MAX_CELL_EDIT_BYTES);
+        if !original.is_null() {
+            input.set(original.raw().to_string());
+        }
+        let tab_id = tab.id;
+        let set_null = original.is_null();
+        self.cell_edit = Some(CellEditState {
+            tab_id,
+            row,
+            col,
+            input,
+            set_null,
+            original,
+        });
+        self.nav = NavTab::Data;
+        self.focus = Focus::DataEdit;
+    }
+
+    pub fn cancel_cell_edit(&mut self) {
+        self.cell_edit = None;
+        if self.focus == Focus::DataEdit {
+            self.focus = Focus::DataGrid;
+        }
+    }
+
+    fn toggle_cell_edit_null(&mut self) {
+        if let Some(edit) = self.cell_edit.as_mut() {
+            edit.set_null = !edit.set_null;
+        }
+    }
+
+    fn handle_data_edit_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Esc if !alt => {
+                self.cancel_cell_edit();
+                return;
+            }
+            KeyCode::Enter if !ctrl && !alt => {
+                self.commit_cell_edit();
+                return;
+            }
+            KeyCode::F(8) if !ctrl && !alt => {
+                self.toggle_cell_edit_null();
+                return;
+            }
+            KeyCode::Tab | KeyCode::BackTab => return,
+            _ => {}
+        }
+        let Some(edit) = self.cell_edit.as_mut() else {
+            self.focus = Focus::DataGrid;
+            return;
+        };
+        if edit.set_null {
+            match key.code {
+                KeyCode::Char(c) if ctrl && !alt && c.eq_ignore_ascii_case(&'u') => {
+                    edit.set_null = false;
+                    edit.input.clear();
+                }
+                KeyCode::Char(c) if !(ctrl && !alt) && !c.is_control() => {
+                    // Typing while the NULL pill is active switches back to a
+                    // text value and appends the typed character.
+                    edit.set_null = false;
+                    edit.input.insert_str(&c.to_string());
+                }
+                KeyCode::Backspace | KeyCode::Delete if !ctrl && !alt => {
+                    edit.set_null = false;
+                }
+                _ => {}
+            }
+            return;
+        }
+        edit.input.handle_edit_key(&key);
+    }
+
+    fn commit_cell_edit(&mut self) {
+        let Some(edit) = self.cell_edit.take() else {
+            if self.focus == Focus::DataEdit {
+                self.focus = Focus::DataGrid;
+            }
+            return;
+        };
+        self.focus = Focus::DataGrid;
+        if self.pending_cell_updates > 0 {
+            self.cell_edit = Some(edit);
+            self.focus = Focus::DataEdit;
+            self.toast_info("Saving the previous cell change — one moment.");
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            self.toast_warn("Not connected any more — the cell edit was cancelled.");
+            return;
+        };
+        let Some(idx) = self.data_tabs.iter().position(|t| t.id == edit.tab_id) else {
+            self.toast_warn("That table tab was closed — the cell edit was cancelled.");
+            return;
+        };
+        let (table, columns, row, col_name) = {
+            let tab = &self.data_tabs[idx];
+            let Some(col_name) = tab.columns.get(edit.col).cloned() else {
+                self.toast_warn("The table changed — the cell edit was cancelled.");
+                return;
+            };
+            let Some(current) = tab
+                .rows
+                .get(edit.row)
+                .and_then(|r| r.get(edit.col))
+                .cloned()
+            else {
+                self.toast_warn("The row changed — the cell edit was cancelled.");
+                return;
+            };
+            if current != edit.original {
+                self.toast_warn("The row changed since editing started — the edit was cancelled.");
+                return;
+            }
+            (
+                tab.table.clone(),
+                tab.columns.clone(),
+                tab.rows[edit.row].clone(),
+                col_name,
+            )
+        };
+        let new_text = edit.input.value.clone();
+        let unchanged = (edit.set_null && edit.original.is_null())
+            || (!edit.set_null
+                && !edit.original.is_null()
+                && edit.original.raw() == new_text.as_str());
+        if unchanged {
+            self.nav = NavTab::Data;
+            self.focus = Focus::DataGrid;
+            self.toast_info("No changes to save");
+            return;
+        }
+        let token = self.next_token();
+        self.pending_cell_updates += 1;
+        self.nav = NavTab::Data;
+        self.focus = Focus::DataGrid;
+        self.toast_info(format!("Saving {col_name}…"));
+        let tx = self.tx.clone();
+        let tab_id = edit.tab_id;
+        let row_index = edit.row;
+        let col_index = edit.col;
+        let original = edit.original.clone();
+        let set_null = edit.set_null;
+        let new_text_for_event = new_text.clone();
+        tokio::spawn(async move {
+            let result = session
+                .update_cell(
+                    &table,
+                    &columns,
+                    &row,
+                    &col_name,
+                    if set_null {
+                        None
+                    } else {
+                        Some(new_text.as_str())
+                    },
+                )
+                .await;
+            let _ = tx.send(AppEvent::CellUpdateDone {
+                token,
+                tab_id,
+                column: col_name,
+                row_index,
+                col_index,
+                original,
+                new_text: new_text_for_event,
+                set_null,
+                result,
+            });
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_cell_update_done(
+        &mut self,
+        _token: u64,
+        tab_id: u64,
+        column: String,
+        row_index: usize,
+        col_index: usize,
+        original: Cell,
+        new_text: String,
+        set_null: bool,
+        result: Result<(), String>,
+    ) {
+        self.pending_cell_updates = self.pending_cell_updates.saturating_sub(1);
+        if self.locked.is_some() {
+            return;
+        }
+        match result {
+            Ok(()) => {
+                self.toast_success(format!("Updated {column}"));
+                if let Some(idx) = self.data_tabs.iter().position(|t| t.id == tab_id) {
+                    // Refresh the page so filters, sorting, totals and any
+                    // triggers/constraints are reflected immediately.
+                    self.load_data_tab(idx);
+                }
+            }
+            Err(message) => {
+                // Preserve the user's draft and reopen the editor on the same
+                // cell so a typo or constraint violation can be corrected.
+                let mut reopened = false;
+                if let Some(idx) = self.data_tabs.iter().position(|t| t.id == tab_id) {
+                    let unchanged = self.data_tabs[idx]
+                        .rows
+                        .get(row_index)
+                        .and_then(|r| r.get(col_index))
+                        .is_some_and(|cell| *cell == original);
+                    if unchanged && !self.data_tabs[idx].loading && self.pending_cell_updates == 0 {
+                        self.cell_edit = Some(CellEditState {
+                            tab_id,
+                            row: row_index,
+                            col: col_index,
+                            input: Input::with_value(new_text, false),
+                            set_null,
+                            original,
+                        });
+                        self.active_data_tab = idx;
+                        self.nav = NavTab::Data;
+                        self.focus = Focus::DataEdit;
+                        reopened = true;
+                    }
+                }
+                if !reopened && self.nav == NavTab::Data {
+                    self.focus = Focus::DataGrid;
+                }
+                if self.overlay.is_none() {
+                    self.show_message("Could not update cell", message);
+                } else {
+                    self.toast_error(format!("Update failed: {}", first_line(&message)));
+                }
+            }
+        }
+    }
+
+    fn copy_active_data_cell(&mut self) {
+        if self.data_tabs.is_empty() {
+            return;
+        }
+        let idx = self.active_data_tab.min(self.data_tabs.len() - 1);
+        let copy = {
+            let tab = &self.data_tabs[idx];
+            tab.rows
+                .get(tab.cursor.row)
+                .and_then(|r| r.get(tab.cursor.col))
+                .map(|cell| {
+                    let col = tab
+                        .columns
+                        .get(tab.cursor.col)
+                        .cloned()
+                        .unwrap_or_else(|| "value".into());
+                    (cell.raw().to_string(), format!("Cell ({col})"))
+                })
+        };
+        if let Some((text, what)) = copy {
+            self.request_copy(text, &what);
+        }
+    }
+
+    fn copy_active_data_row(&mut self) {
+        if self.data_tabs.is_empty() {
+            return;
+        }
+        let idx = self.active_data_tab.min(self.data_tabs.len() - 1);
+        let copy = {
+            let tab = &self.data_tabs[idx];
+            tab.rows.get(tab.cursor.row).map(|row| {
+                let tsv = row.iter().map(|c| c.raw()).collect::<Vec<_>>().join("\t");
+                let n = tab.page * tab.page_size as u64 + tab.cursor.row as u64 + 1;
+                (tsv, format!("Row {n}"))
+            })
+        };
+        if let Some((text, what)) = copy {
+            self.request_copy(text, &what);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Backups workspace
 // ---------------------------------------------------------------------------
 
@@ -1695,13 +2263,17 @@ impl App {
         if self.data.backup_jobs.is_empty() {
             None
         } else {
-            self.data.backup_jobs.get(self.jobs_sel.min(self.data.backup_jobs.len() - 1))
+            self.data
+                .backup_jobs
+                .get(self.jobs_sel.min(self.data.backup_jobs.len() - 1))
         }
     }
 
     pub fn open_new_backup_form(&mut self) {
         if self.data.connections.is_empty() {
-            self.toast_warn("Add a database connection first — backup jobs need something to back up.");
+            self.toast_warn(
+                "Add a database connection first — backup jobs need something to back up.",
+            );
             return;
         }
         let form = BackupForm::new(&self.data.connections, self.active_conn.as_deref());
@@ -1748,7 +2320,8 @@ impl App {
                 return;
             }
         };
-        let editing = matches!(&self.overlay, Some(Overlay::BackupForm(f)) if f.editing_id.is_some());
+        let editing =
+            matches!(&self.overlay, Some(Overlay::BackupForm(f)) if f.editing_id.is_some());
         let mut existed = false;
         if let Some(pos) = self.data.backup_jobs.iter().position(|j| j.id == job.id) {
             // Preserve runtime metadata in case a scheduled run finished while
@@ -1777,7 +2350,11 @@ impl App {
             .get(self.jobs_sel)
             .map(|j| j.name.clone())
             .unwrap_or_else(|| "job".into());
-        let verb = if existed && editing { "updated" } else { "saved" };
+        let verb = if existed && editing {
+            "updated"
+        } else {
+            "saved"
+        };
         self.toast_success(format!("Backup job \"{name}\" {verb}"));
     }
 
@@ -1824,7 +2401,9 @@ impl App {
 
     fn toggle_backup_job(&mut self, id: &str) {
         if self.running_jobs.contains(id) {
-            self.toast_warn("This backup is running — wait for it to finish before pausing or resuming.");
+            self.toast_warn(
+                "This backup is running — wait for it to finish before pausing or resuming.",
+            );
             return;
         }
         let now = now_ts();
@@ -1837,7 +2416,11 @@ impl App {
         } else {
             None
         };
-        let (name, enabled, manual) = (job.name.clone(), job.enabled, job.schedule == vault::Schedule::Manual);
+        let (name, enabled, manual) = (
+            job.name.clone(),
+            job.enabled,
+            job.schedule == vault::Schedule::Manual,
+        );
         self.persist();
         if enabled {
             if manual {
@@ -2008,8 +2591,30 @@ impl App {
 // ---------------------------------------------------------------------------
 
 impl App {
+    /// Whether the local AI assistant is enabled in Settings. Disabled by
+    /// default; nothing is detected for use or spawned until the user opts in.
+    pub fn ai_enabled(&self) -> bool {
+        self.is_unlocked() && self.data.settings.ai.enabled
+    }
+
+    pub fn detect_ai_tools(&self) -> Vec<ToolInfo> {
+        ai::detect_tools_with_overrides(&self.data.settings.ai.tool_paths)
+    }
+
     pub fn toggle_ai(&mut self) {
         if !self.is_unlocked() {
+            return;
+        }
+        if self.cell_edit.is_some() {
+            self.cancel_cell_edit();
+        }
+        if !self.data.settings.ai.enabled {
+            if self.overlay.is_none() {
+                self.open_settings();
+            }
+            self.toast_info(
+                "AI assistant is disabled — enable it in Settings (Cmd+, / Ctrl+, / F9).",
+            );
             return;
         }
         if self.ai.open {
@@ -2018,7 +2623,7 @@ impl App {
         }
         let current = self.ai.selected_kind();
         let preferred = self.data.settings.preferred_ai_tool.clone();
-        self.ai.tools = ai::detect_tools();
+        self.ai.tools = self.detect_ai_tools();
         self.ai.selected = pick_tool_index(&self.ai.tools, current, preferred.as_deref());
         self.ai.open = true;
         if self.focus != Focus::AiPrompt {
@@ -2064,10 +2669,18 @@ impl App {
         if !self.is_unlocked() {
             return;
         }
+        if !self.data.settings.ai.enabled {
+            self.overlay = None;
+            self.open_settings();
+            self.toast_warn(
+                "Enable the AI assistant in Settings first, then run the action again.",
+            );
+            return;
+        }
         if !self.ai.open {
             let current = self.ai.selected_kind();
             let preferred = self.data.settings.preferred_ai_tool.clone();
-            self.ai.tools = ai::detect_tools();
+            self.ai.tools = self.detect_ai_tools();
             self.ai.selected = pick_tool_index(&self.ai.tools, current, preferred.as_deref());
             self.ai.open = true;
         }
@@ -2082,6 +2695,12 @@ impl App {
         if !self.is_unlocked() {
             return;
         }
+        if !self.data.settings.ai.enabled {
+            self.toast_warn(
+                "AI assistant is disabled. Enable it in Settings (Cmd+, / Ctrl+, / F9).",
+            );
+            return;
+        }
         if self.ai.running {
             self.toast_info("An AI request is already running — stop it or wait for it to finish.");
             return;
@@ -2092,13 +2711,14 @@ impl App {
         };
         let Some(program) = tool.path.clone() else {
             self.toast_error(format!(
-                "{} was not found on PATH. Install opencode, Claude Code, or Codex CLI, or pick another tool.",
+                "{} was not found on PATH. Install it, pick another tool, or set a binary override in Settings.",
                 tool.kind.name()
             ));
             return;
         };
         let sql = self.editor.text();
         let question = self.ai.prompt.value.trim().to_string();
+        let ai_settings = self.data.settings.ai.clone();
         match action {
             AiAction::Ask if question.is_empty() => {
                 self.focus = Focus::AiPrompt;
@@ -2119,6 +2739,18 @@ impl App {
                 self.toast_warn("Write a SQL query in the editor first.");
                 return;
             }
+            AiAction::Explain | AiAction::Optimize | AiAction::Fix if !ai_settings.include_sql => {
+                self.toast_warn(
+                    "This AI action needs the current SQL — enable Context: SQL in Settings first.",
+                );
+                return;
+            }
+            AiAction::Fix if !ai_settings.include_last_error => {
+                self.toast_warn(
+                    "Fix needs the last error — enable Context: Last error in Settings first.",
+                );
+                return;
+            }
             _ => {}
         }
         let engine = self
@@ -2127,12 +2759,22 @@ impl App {
             .and_then(|id| self.data.connection(id))
             .map(|c| c.kind.label())
             .unwrap_or("unknown (no database connected)");
-        let schema_text = self
-            .schema
-            .as_ref()
-            .map(|s| s.describe_for_ai(12_000))
-            .unwrap_or_else(|| "-- schema not loaded (no database connected or schema loading failed)\n".to_string());
-        let error_text = self.last_query_error.clone();
+        let schema_text = if ai_settings.include_schema {
+            self.schema
+                .as_ref()
+                .map(|s| s.describe_for_ai(ai_settings.schema_max_chars as usize))
+                .unwrap_or_else(|| {
+                    "-- schema not loaded (no database connected or schema loading failed)\n"
+                        .to_string()
+                })
+        } else {
+            String::new()
+        };
+        let error_text = if ai_settings.include_last_error {
+            self.last_query_error.clone()
+        } else {
+            None
+        };
         let prompt = {
             let ctx = PromptContext {
                 engine,
@@ -2140,6 +2782,11 @@ impl App {
                 sql: &sql,
                 error: error_text.as_deref(),
                 question: &question,
+                include_schema: ai_settings.include_schema,
+                include_sql: ai_settings.include_sql,
+                include_error: ai_settings.include_last_error,
+                schema_max_chars: ai_settings.schema_max_chars as usize,
+                extra_instructions: &ai_settings.extra_instructions,
             };
             ai::build_prompt(action, &ctx)
         };
@@ -2155,11 +2802,16 @@ impl App {
         self.ai.auto_scroll = true;
         self.ai.max_scroll = 0;
         self.ai.last_action = Some(action);
+        let schema_note = if ai_settings.include_schema {
+            format!("{table_count} objects")
+        } else {
+            "no schema".to_string()
+        };
         self.ai.context_note = format!(
-            "{} · {} · {} objects{}",
+            "{} · {} · {}{}",
             tool.kind.name(),
             engine,
-            table_count,
+            schema_note,
             match action {
                 AiAction::Ask => "",
                 AiAction::Explain => " · explain",
@@ -2188,6 +2840,7 @@ impl App {
             prompt,
             run_id,
             cancel_rx,
+            Duration::from_secs(ai_settings.timeout_seconds.max(1) as u64),
             ai_tx,
         ));
     }
@@ -2231,13 +2884,21 @@ impl App {
             } else {
                 self.ai.extracted_sql = ai::extract_sql(&self.ai.output);
                 if self.ai.extracted_sql.is_some() {
-                    self.toast_success(format!("AI response ready · SQL extracted ({})", format_duration_ms(result.duration_ms)));
+                    self.toast_success(format!(
+                        "AI response ready · SQL extracted ({})",
+                        format_duration_ms(result.duration_ms)
+                    ));
                 } else {
-                    self.toast_success(format!("AI response ready · {}", format_duration_ms(result.duration_ms)));
+                    self.toast_success(format!(
+                        "AI response ready · {}",
+                        format_duration_ms(result.duration_ms)
+                    ));
                 }
             }
         } else {
-            let message = result.error.unwrap_or_else(|| "Unknown AI error".to_string());
+            let message = result
+                .error
+                .unwrap_or_else(|| "Unknown AI error".to_string());
             if message == "Cancelled" {
                 if self.ai.output.trim().is_empty() {
                     self.ai.output = "[Stopped]".to_string();
@@ -2249,7 +2910,9 @@ impl App {
                 if !self.ai.output.trim().is_empty() {
                     self.ai.output.push_str("\n\n");
                 }
-                self.ai.output.push_str(&format!("[{} error]\n{}", tool, message));
+                self.ai
+                    .output
+                    .push_str(&format!("[{} error]\n{}", tool, message));
                 self.toast_error(format!("{tool} failed — see the assistant panel"));
             }
             self.ai.extracted_sql = None;
@@ -2257,11 +2920,11 @@ impl App {
     }
 
     fn cancel_ai(&mut self) {
-        if self.ai.running {
-            if let Some(cancel) = self.ai.cancel.take() {
-                let _ = cancel.send(());
-                self.toast_info("Stopping AI request…");
-            }
+        if self.ai.running
+            && let Some(cancel) = self.ai.cancel.take()
+        {
+            let _ = cancel.send(());
+            self.toast_info("Stopping AI request…");
         }
     }
 
@@ -2280,6 +2943,12 @@ impl App {
     }
 
     fn use_ai_sql(&mut self) {
+        if !self.ai_enabled() {
+            self.toast_warn(
+                "AI assistant is disabled — enable it in Settings (Cmd+, / Ctrl+, / F9).",
+            );
+            return;
+        }
         let Some(sql) = self.ai.extracted_sql.clone() else {
             self.toast_warn("No SQL code block found in the AI response.");
             return;
@@ -2322,10 +2991,17 @@ impl App {
     }
 
     pub fn request_quit(&mut self) {
-        if self.query_running || self.ai.running || !self.running_jobs.is_empty() {
+        if self.query_running
+            || self.ai.running
+            || !self.running_jobs.is_empty()
+            || self.pending_cell_updates > 0
+        {
             let mut parts = Vec::new();
             if self.query_running {
                 parts.push("a query is running");
+            }
+            if self.pending_cell_updates > 0 {
+                parts.push("a cell update is still being saved");
             }
             if self.ai.running {
                 parts.push("an AI request is running");
@@ -2354,10 +3030,92 @@ impl App {
             ConfirmAction::DeleteConnection(id) => self.delete_connection_now(&id),
             ConfirmAction::DeleteSnippet(id) => self.delete_snippet_now(&id),
             ConfirmAction::DeleteJob(id) => self.delete_backup_job_now(&id),
+            // Handled specially in `confirm_now` because it needs the pending form.
+            ConfirmAction::CreateSqliteDatabase => {}
             ConfirmAction::Quit => {
                 self.persist();
                 self.quit = true;
             }
+        }
+    }
+
+    pub fn open_settings(&mut self) {
+        if !self.is_unlocked() {
+            return;
+        }
+        let form = SettingsForm::from_settings(&self.data.settings);
+        self.overlay = Some(Overlay::Settings(form));
+    }
+
+    fn save_settings_form(&mut self) {
+        let result = match self.overlay.as_ref() {
+            Some(Overlay::Settings(f)) => f.validate(&self.data.settings),
+            _ => return,
+        };
+        let settings = match result {
+            Ok(settings) => settings,
+            Err(msg) => {
+                if let Some(Overlay::Settings(f)) = self.overlay.as_mut() {
+                    f.error = Some(msg);
+                }
+                return;
+            }
+        };
+        let was_enabled = self.data.settings.ai.enabled;
+        self.data.settings = settings;
+        self.overlay = None;
+        let enabled = self.data.settings.ai.enabled;
+        let want = self
+            .data
+            .settings
+            .preferred_ai_tool
+            .as_deref()
+            .and_then(ToolKind::from_key);
+        self.ai.tools = self.detect_ai_tools();
+        self.ai.selected = pick_tool_index(&self.ai.tools, want, want.map(|k| k.key()));
+        if !enabled {
+            if let Some(cancel) = self.ai.cancel.take() {
+                let _ = cancel.send(());
+            }
+            self.ai.open = false;
+            if self.focus == Focus::AiPrompt {
+                let target = self.ai.return_focus;
+                self.focus = if target == Focus::AiPrompt {
+                    Focus::Editor
+                } else {
+                    target
+                };
+            }
+        }
+        if !self.persist() {
+            return;
+        }
+        if !enabled {
+            self.toast_info("Settings saved · AI assistant disabled");
+            return;
+        }
+        let preferred_available =
+            want.is_some_and(|k| self.ai.tools.iter().any(|t| t.kind == k && t.available()));
+        let any_available = self.ai.tools.iter().any(|t| t.available());
+        if !preferred_available {
+            if any_available {
+                let fallback = self
+                    .ai
+                    .selected_kind()
+                    .map(|k| k.name())
+                    .unwrap_or("another tool");
+                self.toast_warn(format!(
+                    "Settings saved — preferred tool is unavailable; using {fallback} instead."
+                ));
+            } else {
+                self.toast_warn(
+                    "Settings saved, but no AI tool is available. Install one, set a binary override, or adjust the path.",
+                );
+            }
+        } else if !was_enabled {
+            self.toast_success("Settings saved · AI assistant enabled");
+        } else {
+            self.toast_success("Settings saved");
         }
     }
 
@@ -2388,30 +3146,115 @@ impl App {
                 command,
             });
         };
-        add("Run query".into(), "F5 · Ctrl+Enter".into(), "Query", Command::RunQuery);
-        add("Save SQL snippet…".into(), "Ctrl+S".into(), "Query", Command::SaveSnippet);
-        add("Clear editor".into(), "Ctrl+L in editor · undoable".into(), "Query", Command::ClearEditor);
-        add("Refresh schema".into(), "F6".into(), "Query", Command::RefreshSchema);
-        add("AI: explain current SQL".into(), "uses current editor query".into(), "AI", Command::ExplainAi);
-        add("AI: optimize current SQL".into(), "uses current editor query".into(), "AI", Command::OptimizeAi);
-        add("AI: fix last error".into(), "uses last failed query".into(), "AI", Command::FixAi);
-        add("Toggle AI assistant".into(), "F2".into(), "AI", Command::ToggleAi);
-        add("Query history".into(), "saved in encrypted vault".into(), "Query", Command::OpenHistory);
+        add(
+            "Run query".into(),
+            "F5 · Ctrl+Enter".into(),
+            "Query",
+            Command::RunQuery,
+        );
+        add(
+            "Save SQL snippet…".into(),
+            "Ctrl+S".into(),
+            "Query",
+            Command::SaveSnippet,
+        );
+        add(
+            "Clear editor".into(),
+            "Ctrl+L in editor · undoable".into(),
+            "Query",
+            Command::ClearEditor,
+        );
+        add(
+            "Refresh schema".into(),
+            "F6".into(),
+            "Query",
+            Command::RefreshSchema,
+        );
+        add(
+            "AI: explain current SQL".into(),
+            "uses current editor query".into(),
+            "AI",
+            Command::ExplainAi,
+        );
+        add(
+            "AI: optimize current SQL".into(),
+            "uses current editor query".into(),
+            "AI",
+            Command::OptimizeAi,
+        );
+        add(
+            "AI: fix last error".into(),
+            "uses last failed query".into(),
+            "AI",
+            Command::FixAi,
+        );
+        add(
+            "Toggle AI assistant".into(),
+            "F2".into(),
+            "AI",
+            Command::ToggleAi,
+        );
+        add(
+            "Query history".into(),
+            "saved in encrypted vault".into(),
+            "Query",
+            Command::OpenHistory,
+        );
         if !self.data_tabs.is_empty() {
-            add("Close active data tab".into(), "Ctrl+W".into(), "Data", Command::CloseDataTab);
-            add("Next data tab".into(), "Ctrl+→".into(), "Data", Command::NextDataTab);
-            add("Previous data tab".into(), "Ctrl+←".into(), "Data", Command::PrevDataTab);
+            add(
+                "Close active data tab".into(),
+                "Ctrl+W".into(),
+                "Data",
+                Command::CloseDataTab,
+            );
+            add(
+                "Next data tab".into(),
+                "Ctrl+→".into(),
+                "Data",
+                Command::NextDataTab,
+            );
+            add(
+                "Previous data tab".into(),
+                "Ctrl+←".into(),
+                "Data",
+                Command::PrevDataTab,
+            );
         }
-        add("New connection…".into(), "+ in sidebar".into(), "Connections", Command::NewConnection);
+        add(
+            "New connection…".into(),
+            "+ in sidebar".into(),
+            "Connections",
+            Command::NewConnection,
+        );
         if let Some(active) = self.active_conn.clone() {
-            add("Edit active connection…".into(), "e in sidebar".into(), "Connections", Command::EditActiveConnection);
-            add("Delete active connection…".into(), "d in sidebar".into(), "Connections", Command::DeleteActiveConnection);
-            add("Disconnect".into(), "x in sidebar".into(), "Connections", Command::Disconnect);
+            add(
+                "Edit active connection…".into(),
+                "e in sidebar".into(),
+                "Connections",
+                Command::EditActiveConnection,
+            );
+            add(
+                "Delete active connection…".into(),
+                "d in sidebar".into(),
+                "Connections",
+                Command::DeleteActiveConnection,
+            );
+            add(
+                "Disconnect".into(),
+                "x in sidebar".into(),
+                "Connections",
+                Command::Disconnect,
+            );
             let _ = active;
         }
         for cfg in &self.data.connections {
             let hint = format!("{} · {}", cfg.kind.label(), cfg.target_label());
-            add(format!("Connect: {}", cfg.name), hint, "Connect", Command::Connect(cfg.id.clone()));
+            add(
+                format!("Connect: {}", cfg.name),
+                hint,
+                "Connect",
+                Command::Connect(cfg.id.clone()),
+            );
         }
         for snippet in &self.data.snippets {
             add(
@@ -2431,16 +3274,62 @@ impl App {
                 );
             }
         }
-        add("New backup job…".into(), "scheduled or manual".into(), "Backups", Command::NewBackupJob);
+        add(
+            "New backup job…".into(),
+            "scheduled or manual".into(),
+            "Backups",
+            Command::NewBackupJob,
+        );
         if let Some(job) = self.selected_job() {
-            add("Run selected backup job".into(), job.name.clone(), "Backups", Command::RunSelectedBackup);
-            add("Edit selected backup job…".into(), job.name.clone(), "Backups", Command::EditJob(job.id.clone()));
-            add("Delete selected backup job…".into(), job.name.clone(), "Backups", Command::DeleteJob(job.id.clone()));
+            add(
+                "Run selected backup job".into(),
+                job.name.clone(),
+                "Backups",
+                Command::RunSelectedBackup,
+            );
+            add(
+                "Edit selected backup job…".into(),
+                job.name.clone(),
+                "Backups",
+                Command::EditJob(job.id.clone()),
+            );
+            add(
+                "Delete selected backup job…".into(),
+                job.name.clone(),
+                "Backups",
+                Command::DeleteJob(job.id.clone()),
+            );
         }
-        add("Go to Query".into(), "Alt+1".into(), "Navigate", Command::GoQuery);
-        add("Go to Data".into(), "Alt+2".into(), "Navigate", Command::GoData);
-        add("Go to Backups".into(), "Alt+3".into(), "Navigate", Command::GoBackups);
-        add("Lock vault".into(), "requires master password to reopen".into(), "Vault", Command::LockVault);
+        add(
+            "Go to Query".into(),
+            "Alt+1".into(),
+            "Navigate",
+            Command::GoQuery,
+        );
+        add(
+            "Go to Data".into(),
+            "Alt+2".into(),
+            "Navigate",
+            Command::GoData,
+        );
+        add(
+            "Go to Backups".into(),
+            "Alt+3".into(),
+            "Navigate",
+            Command::GoBackups,
+        );
+        add(
+            "Settings…".into(),
+            "Cmd+, / Ctrl+, / F9".into(),
+            "App",
+            Command::Settings,
+        );
+        add(
+            "Lock vault".into(),
+            "requires master password to reopen".into(),
+            "Vault",
+            Command::LockVault,
+        );
         add("Help & shortcuts".into(), "F1".into(), "App", Command::Help);
         add("Quit pgrs".into(), "Ctrl+Q".into(), "App", Command::Quit);
         self.overlay = Some(Overlay::Palette(PaletteState::new(items)));
@@ -2480,6 +3369,14 @@ impl App {
             }
             Command::ClearEditor => self.clear_editor(),
             Command::RefreshSchema => self.refresh_schema(),
+            Command::EditDataCell => {
+                self.focus = Focus::DataGrid;
+                self.nav = NavTab::Data;
+                self.start_cell_edit();
+            }
+            Command::ShowDataRow => self.open_record_from_data(),
+            Command::CopyDataCell => self.copy_active_data_cell(),
+            Command::CopyDataRow => self.copy_active_data_row(),
             Command::ToggleAi => self.toggle_ai(),
             Command::ExplainAi => self.open_ai_and_run(AiAction::Explain),
             Command::OptimizeAi => self.open_ai_and_run(AiAction::Optimize),
@@ -2512,6 +3409,7 @@ impl App {
                 }
             }
             Command::OpenHistory => self.open_history(),
+            Command::Settings => self.open_settings(),
             Command::LockVault => self.lock_vault(),
             Command::Help => self.open_help(),
             Command::Quit => self.request_quit(),
@@ -2571,6 +3469,7 @@ impl App {
 
     fn open_vault_menu(&mut self, x: u16, y: u16) {
         let items = vec![
+            ContextItem::new("Settings…", "Cmd+,", Command::Settings),
             ContextItem::new("Lock vault", "Ctrl+P", Command::LockVault),
             ContextItem::new("Help & shortcuts", "F1", Command::Help),
             ContextItem::new("Quit pgrs", "Ctrl+Q", Command::Quit),
@@ -2613,6 +3512,19 @@ impl App {
                 self.handle_connection_tested(token, result)
             }
             AppEvent::BackupDone { job_id, outcome } => self.handle_backup_done(job_id, outcome),
+            AppEvent::CellUpdateDone {
+                token,
+                tab_id,
+                column,
+                row_index,
+                col_index,
+                original,
+                new_text,
+                set_null,
+                result,
+            } => self.handle_cell_update_done(
+                token, tab_id, column, row_index, col_index, original, new_text, set_null, result,
+            ),
             AppEvent::AiChunk { run_id, text } => self.handle_ai_chunk(run_id, text),
             AppEvent::AiDone { run_id, result } => self.handle_ai_done(run_id, result),
             AppEvent::Tick => self.on_tick(),
@@ -2632,7 +3544,11 @@ impl App {
     pub fn on_tick(&mut self) {
         self.now = now_ts();
         self.tick_count = self.tick_count.wrapping_add(1);
-        if self.toast.as_ref().is_some_and(|t| Instant::now() >= t.until) {
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|t| Instant::now() >= t.until)
+        {
             self.toast = None;
         }
         self.scheduler_tick();
@@ -2647,7 +3563,13 @@ impl App {
     fn handle_locked_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
-        if ctrl && !alt && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Char('c') | KeyCode::Char('C')) {
+        if ctrl
+            && !alt
+            && matches!(
+                key.code,
+                KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Char('c') | KeyCode::Char('C')
+            )
+        {
             self.quit = true;
             return;
         }
@@ -2722,11 +3644,13 @@ impl App {
             return;
         }
         if ctrl && !alt && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
-            if self.overlay.is_none() && self.focus == Focus::Editor && self.nav == NavTab::Query {
-                if let Some(text) = self.editor.selection_text() {
-                    self.request_copy(text, "Selection");
-                    return;
-                }
+            if self.overlay.is_none()
+                && self.focus == Focus::Editor
+                && self.nav == NavTab::Query
+                && let Some(text) = self.editor.selection_text()
+            {
+                self.request_copy(text, "Selection");
+                return;
             }
             self.request_quit();
             return;
@@ -2736,6 +3660,26 @@ impl App {
             return;
         }
         if !self.is_unlocked() {
+            return;
+        }
+        // While a table cell is being edited, all keyboard input belongs to the
+        // inline editor (Esc cancels, Enter saves, F8 toggles NULL). This keeps
+        // refresh/navigation shortcuts from swapping rows underneath the edit.
+        if self.focus == Focus::DataEdit {
+            self.handle_data_edit_key(key);
+            return;
+        }
+        if self.cell_edit.is_some() {
+            self.cancel_cell_edit();
+        }
+        // Settings: Cmd+, (macOS terminals that forward Super), Ctrl+, and F9
+        // as a portable fallback.
+        let super_key = key.modifiers.contains(KeyModifiers::SUPER);
+        if (super_key && key.code == KeyCode::Char(','))
+            || (ctrl && !alt && key.code == KeyCode::Char(','))
+            || key.code == KeyCode::F(9)
+        {
+            self.open_settings();
             return;
         }
         if ctrl && !alt {
@@ -2825,6 +3769,7 @@ impl App {
             Focus::Results => self.handle_results_key(key),
             Focus::DataGrid => self.handle_data_grid_key(key),
             Focus::DataFilter => self.handle_data_filter_key(key),
+            Focus::DataEdit => self.handle_data_edit_key(key),
             Focus::Backups => self.handle_backups_key(key),
             Focus::AiPrompt => self.handle_ai_prompt_key(key),
         }
@@ -2889,16 +3834,24 @@ impl App {
                     KeyCode::Enter => activate = true,
                     KeyCode::Char('a') => new_conn = true,
                     KeyCode::Char('e') => {
-                        edit_conn = self.data.connections.get(self.sidebar_conn_sel).map(|c| c.id.clone());
+                        edit_conn = self
+                            .data
+                            .connections
+                            .get(self.sidebar_conn_sel)
+                            .map(|c| c.id.clone());
                     }
                     KeyCode::Char('d') => {
-                        delete_conn = self.data.connections.get(self.sidebar_conn_sel).map(|c| c.id.clone());
+                        delete_conn = self
+                            .data
+                            .connections
+                            .get(self.sidebar_conn_sel)
+                            .map(|c| c.id.clone());
                     }
                     KeyCode::Char('x') => {
-                        if let Some(c) = self.data.connections.get(self.sidebar_conn_sel) {
-                            if self.active_conn.as_deref() == Some(c.id.as_str()) {
-                                disconnect = true;
-                            }
+                        if let Some(c) = self.data.connections.get(self.sidebar_conn_sel)
+                            && self.active_conn.as_deref() == Some(c.id.as_str())
+                        {
+                            disconnect = true;
                         }
                     }
                     _ => {}
@@ -2955,10 +3908,12 @@ impl App {
                             let len = self.data.snippets.len();
                             match key.code {
                                 KeyCode::Up | KeyCode::Char('k') if len > 0 => {
-                                    self.sidebar_saved_sel = self.sidebar_saved_sel.saturating_sub(1);
+                                    self.sidebar_saved_sel =
+                                        self.sidebar_saved_sel.saturating_sub(1);
                                 }
                                 KeyCode::Down | KeyCode::Char('j') if len > 0 => {
-                                    self.sidebar_saved_sel = (self.sidebar_saved_sel + 1).min(len - 1);
+                                    self.sidebar_saved_sel =
+                                        (self.sidebar_saved_sel + 1).min(len - 1);
                                 }
                                 KeyCode::Home if len > 0 => self.sidebar_saved_sel = 0,
                                 KeyCode::End if len > 0 => self.sidebar_saved_sel = len - 1,
@@ -3064,7 +4019,8 @@ impl App {
             let row_count = res.rows.len();
             let col_count = res.columns.len();
             if self.result_cursors.len() < result_len {
-                self.result_cursors.resize(result_len, GridCursor::default());
+                self.result_cursors
+                    .resize(result_len, GridCursor::default());
             }
             match key.code {
                 KeyCode::Left if !ctrl && !alt && tabular && col_count > 0 => {
@@ -3237,12 +4193,23 @@ impl App {
             KeyCode::Char(']') if !ctrl && !alt => {
                 self.goto_data_page(1);
             }
-            KeyCode::Enter | KeyCode::Char('o') if !ctrl && !alt => {
+            KeyCode::Enter | KeyCode::Char('e') if !ctrl && !alt => {
+                self.start_cell_edit();
+            }
+            KeyCode::Char('o') if !ctrl && !alt => {
                 self.open_record_from_data();
             }
             KeyCode::Char('y') if !ctrl && !alt => {
-                if let Some(cell) = tab.rows.get(tab.cursor.row).and_then(|r| r.get(tab.cursor.col)) {
-                    let col = tab.columns.get(tab.cursor.col).cloned().unwrap_or_else(|| "value".into());
+                if let Some(cell) = tab
+                    .rows
+                    .get(tab.cursor.row)
+                    .and_then(|r| r.get(tab.cursor.col))
+                {
+                    let col = tab
+                        .columns
+                        .get(tab.cursor.col)
+                        .cloned()
+                        .unwrap_or_else(|| "value".into());
                     let text = cell.raw().to_string();
                     self.request_copy(text, &format!("Cell ({col})"));
                 }
@@ -3379,6 +4346,7 @@ impl App {
             Conn,
             Snippet,
             Backup,
+            Settings,
             Confirm,
             Message,
             Palette,
@@ -3391,6 +4359,7 @@ impl App {
             Some(Overlay::ConnectionForm(_)) => Kind::Conn,
             Some(Overlay::SnippetForm(_)) => Kind::Snippet,
             Some(Overlay::BackupForm(_)) => Kind::Backup,
+            Some(Overlay::Settings(_)) => Kind::Settings,
             Some(Overlay::Confirm(_)) => Kind::Confirm,
             Some(Overlay::Message(_)) => Kind::Message,
             Some(Overlay::Palette(_)) => Kind::Palette,
@@ -3404,6 +4373,7 @@ impl App {
             Kind::Conn => self.key_connection_form(key),
             Kind::Snippet => self.key_snippet_form(key),
             Kind::Backup => self.key_backup_form(key),
+            Kind::Settings => self.key_settings_form(key),
             Kind::Confirm => self.key_confirm(key),
             Kind::Message => {
                 if matches!(
@@ -3473,11 +4443,11 @@ impl App {
                         }
                     }
                     _ => {
-                        if let Some(inp) = f.active_input_mut() {
-                            if inp.handle_edit_key(&key) {
-                                f.error = None;
-                                f.test_result = None;
-                            }
+                        if let Some(inp) = f.active_input_mut()
+                            && inp.handle_edit_key(&key)
+                        {
+                            f.error = None;
+                            f.test_result = None;
                         }
                     }
                 },
@@ -3575,10 +4545,10 @@ impl App {
                         }
                     }
                     _ => {
-                        if let Some(inp) = f.active_input_mut() {
-                            if inp.handle_edit_key(&key) {
-                                f.error = None;
-                            }
+                        if let Some(inp) = f.active_input_mut()
+                            && inp.handle_edit_key(&key)
+                        {
+                            f.error = None;
                         }
                     }
                 },
@@ -3586,6 +4556,72 @@ impl App {
         }
         match action {
             1 => self.save_backup_form(),
+            2 => self.overlay = None,
+            _ => {}
+        }
+    }
+
+    fn key_settings_form(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let mut action = 0u8; // 1 save, 2 cancel
+        if let Some(Overlay::Settings(f)) = self.overlay.as_mut() {
+            let last = f.visible_fields().len().saturating_sub(1);
+            let field = f.active_field();
+            match key.code {
+                KeyCode::Esc => action = 2,
+                KeyCode::Tab | KeyCode::Down => f.cycle_field(1),
+                KeyCode::BackTab | KeyCode::Up => f.cycle_field(-1),
+                KeyCode::Enter => {
+                    if ctrl || f.active >= last {
+                        action = 1;
+                    } else {
+                        f.cycle_field(1);
+                    }
+                }
+                KeyCode::Char(c) if ctrl && !alt && c.eq_ignore_ascii_case(&'s') => action = 1,
+                _ => match field {
+                    SettingsField::Tool => {
+                        if !ctrl && !alt {
+                            match key.code {
+                                KeyCode::Left => f.cycle_tool(false),
+                                KeyCode::Right | KeyCode::Char(' ') => f.cycle_tool(true),
+                                _ => {}
+                            }
+                        }
+                    }
+                    SettingsField::PageSize => {
+                        if !ctrl && !alt {
+                            match key.code {
+                                KeyCode::Left => f.cycle_page(false),
+                                KeyCode::Right | KeyCode::Char(' ') => f.cycle_page(true),
+                                _ => {}
+                            }
+                        }
+                    }
+                    fld if fld.is_toggle() => {
+                        if !ctrl
+                            && !alt
+                            && matches!(
+                                key.code,
+                                KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                            )
+                        {
+                            f.change_active(true);
+                        }
+                    }
+                    _ => {
+                        if let Some(inp) = f.active_input_mut()
+                            && inp.handle_edit_key(&key)
+                        {
+                            f.error = None;
+                        }
+                    }
+                },
+            }
+        }
+        match action {
+            1 => self.save_settings_form(),
             2 => self.overlay = None,
             _ => {}
         }
@@ -3615,8 +4651,16 @@ impl App {
             _ => None,
         };
         self.overlay = None;
-        if let Some(action) = action {
-            self.execute_confirm(action);
+        match action {
+            Some(ConfirmAction::CreateSqliteDatabase) => self.confirm_create_sqlite(),
+            Some(action) => self.execute_confirm(action),
+            None => {
+                // Cancelling the "create SQLite database" confirmation restores
+                // the filled connection form untouched.
+                if self.pending_connection_form.is_some() {
+                    self.cancel_pending_connection();
+                }
+            }
         }
     }
 
@@ -3652,9 +4696,7 @@ impl App {
         if let Some(Overlay::Help(h)) = self.overlay.as_mut() {
             let max = h.max_scroll as i64;
             match key.code {
-                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::F(1) => {
-                    close = true
-                }
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::F(1) => close = true,
                 KeyCode::Up | KeyCode::Char('k') => {
                     h.scroll = h.scroll.saturating_sub(1).min(h.max_scroll);
                 }
@@ -3771,6 +4813,32 @@ impl App {
                 } else if let Some(Overlay::BackupForm(f)) = self.overlay.as_mut() {
                     let len = f.visible_fields().len();
                     f.active = i.min(len.saturating_sub(1));
+                } else if let Some(Overlay::Settings(f)) = self.overlay.as_mut() {
+                    let len = f.visible_fields().len();
+                    f.active = i.min(len.saturating_sub(1));
+                }
+            }
+            Hit::SettingsToggle(idx) => {
+                if let Some(Overlay::Settings(f)) = self.overlay.as_mut() {
+                    let len = f.visible_fields().len();
+                    f.active = idx.min(len.saturating_sub(1));
+                    f.change_active(true);
+                    f.error = None;
+                }
+            }
+            Hit::SettingsTool(kind) => {
+                if let Some(Overlay::Settings(f)) = self.overlay.as_mut() {
+                    f.set_active_field(SettingsField::Tool);
+                    f.select_tool(kind);
+                }
+            }
+            Hit::SettingsPage(idx) => {
+                if let Some(Overlay::Settings(f)) = self.overlay.as_mut() {
+                    f.set_active_field(SettingsField::PageSize);
+                    if idx < crate::forms::PAGE_SIZE_OPTIONS.len() {
+                        f.page_idx = idx;
+                        f.error = None;
+                    }
                 }
             }
             Hit::FormConnKind(kind) => {
@@ -3792,17 +4860,20 @@ impl App {
                     Conn,
                     Snippet,
                     Backup,
+                    Settings,
                 }
                 let which = match self.overlay.as_ref() {
                     Some(Overlay::ConnectionForm(_)) => Save::Conn,
                     Some(Overlay::SnippetForm(_)) => Save::Snippet,
                     Some(Overlay::BackupForm(_)) => Save::Backup,
+                    Some(Overlay::Settings(_)) => Save::Settings,
                     _ => Save::None,
                 };
                 match which {
                     Save::Conn => self.save_connection_form(),
                     Save::Snippet => self.save_snippet_form(),
                     Save::Backup => self.save_backup_form(),
+                    Save::Settings => self.save_settings_form(),
                     Save::None => {}
                 }
             }
@@ -3933,7 +5004,9 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.on_left_click(mouse.column, mouse.row, mouse.modifiers)
             }
-            MouseEventKind::Down(MouseButton::Right) => self.on_right_click(mouse.column, mouse.row),
+            MouseEventKind::Down(MouseButton::Right) => {
+                self.on_right_click(mouse.column, mouse.row)
+            }
             MouseEventKind::Drag(MouseButton::Left) => self.on_drag(mouse.column, mouse.row),
             MouseEventKind::Up(MouseButton::Left) => {
                 self.dragging = DragKind::None;
@@ -3989,10 +5062,9 @@ impl App {
             };
             let now = Instant::now();
             let double = if matches!(hit, Hit::HistoryItem(_)) {
-                let d = self
-                    .last_click
-                    .as_ref()
-                    .is_some_and(|(t, h)| *h == hit && now.duration_since(*t) <= Duration::from_millis(400));
+                let d = self.last_click.as_ref().is_some_and(|(t, h)| {
+                    *h == hit && now.duration_since(*t) <= Duration::from_millis(400)
+                });
                 self.last_click = if d { None } else { Some((now, hit.clone())) };
                 d
             } else {
@@ -4012,12 +5084,15 @@ impl App {
                 Hit::ResultCell { .. } | Hit::DataCell { .. } | Hit::JobRow(_)
             );
             let double = doubleable
-                && self
-                    .last_click
-                    .as_ref()
-                    .is_some_and(|(t, h)| *h == hit && now.duration_since(*t) <= Duration::from_millis(400));
+                && self.last_click.as_ref().is_some_and(|(t, h)| {
+                    *h == hit && now.duration_since(*t) <= Duration::from_millis(400)
+                });
             if doubleable {
-                self.last_click = if double { None } else { Some((now, hit.clone())) };
+                self.last_click = if double {
+                    None
+                } else {
+                    Some((now, hit.clone()))
+                };
             } else {
                 self.last_click = None;
             }
@@ -4026,22 +5101,21 @@ impl App {
         }
         self.last_click = None;
         // Click inside the SQL text area starts a selection / places the cursor.
-        if self.nav == NavTab::Query {
-            if let Some(rect) = self.layout.editor_text {
-                if in_rect(rect, x, y) {
-                    let rel_row = (y - rect.y) as usize;
-                    let rel_x = (x - rect.x) as usize;
-                    let row = self.editor.scroll_row + rel_row;
-                    if row < self.editor.lines.len() {
-                        self.focus = Focus::Editor;
-                        if modifiers.contains(KeyModifiers::SHIFT) {
-                            self.editor.set_cursor_from_mouse(row, rel_x, true);
-                        } else {
-                            self.editor.begin_mouse_selection(row, rel_x);
-                        }
-                        self.dragging = DragKind::Editor;
-                    }
+        if self.nav == NavTab::Query
+            && let Some(rect) = self.layout.editor_text
+            && in_rect(rect, x, y)
+        {
+            let rel_row = (y - rect.y) as usize;
+            let rel_x = (x - rect.x) as usize;
+            let row = self.editor.scroll_row + rel_row;
+            if row < self.editor.lines.len() {
+                self.focus = Focus::Editor;
+                if modifiers.contains(KeyModifiers::SHIFT) {
+                    self.editor.set_cursor_from_mouse(row, rel_x, true);
+                } else {
+                    self.editor.begin_mouse_selection(row, rel_x);
                 }
+                self.dragging = DragKind::Editor;
             }
         }
     }
@@ -4084,6 +5158,9 @@ impl App {
         if !self.is_unlocked() {
             return;
         }
+        if self.focus == Focus::DataEdit {
+            self.cancel_cell_edit();
+        }
         let Some(hit) = self.hit_at(x, y) else {
             return;
         };
@@ -4094,12 +5171,8 @@ impl App {
                     self.sidebar_section = SidebarSection::Connections;
                 }
                 let is_active = self.active_conn.as_deref() == Some(id.as_str());
-                let items = crate::forms::connection_menu(
-                    &id,
-                    is_active,
-                    &self.data.connections,
-                    false,
-                );
+                let items =
+                    crate::forms::connection_menu(&id, is_active, &self.data.connections, false);
                 self.overlay = Some(Overlay::Context(ContextMenu::new(x, y, items)));
             }
             Hit::Snippet(id) => {
@@ -4114,7 +5187,11 @@ impl App {
                 self.overlay = Some(Overlay::Context(ContextMenu::new(x, y, items)));
             }
             Hit::Table(key) => {
-                let items = vec![ContextItem::new("Browse rows", "↵", Command::BrowseTable(key))];
+                let items = vec![ContextItem::new(
+                    "Browse rows",
+                    "↵",
+                    Command::BrowseTable(key),
+                )];
                 self.overlay = Some(Overlay::Context(ContextMenu::new(x, y, items)));
             }
             Hit::JobRow(i) => {
@@ -4129,11 +5206,34 @@ impl App {
                 }
             }
             Hit::HeaderConnection => self.open_header_connection_menu(x, y),
+            Hit::DataCell { row, col } => {
+                if self.data_tabs.is_empty() {
+                    return;
+                }
+                self.active_data_tab = self.active_data_tab.min(self.data_tabs.len() - 1);
+                if let Some(tab) = self.data_tabs.get_mut(self.active_data_tab) {
+                    tab.cursor.row = row;
+                    tab.cursor.col = col;
+                }
+                self.nav = NavTab::Data;
+                self.focus = Focus::DataGrid;
+                let items = vec![
+                    ContextItem::new("Edit cell…", "Enter", Command::EditDataCell),
+                    ContextItem::new("Row details", "o", Command::ShowDataRow),
+                    ContextItem::new("Copy cell", "y", Command::CopyDataCell),
+                    ContextItem::new("Copy row", "Y", Command::CopyDataRow),
+                ];
+                self.overlay = Some(Overlay::Context(ContextMenu::new(x, y, items)));
+            }
             Hit::DataTab(id) => {
                 if let Some(pos) = self.data_tabs.iter().position(|t| t.id == id) {
                     self.active_data_tab = pos;
                     self.focus = Focus::DataGrid;
-                    let items = vec![ContextItem::new("Close tab", "Ctrl+W", Command::CloseDataTab)];
+                    let items = vec![ContextItem::new(
+                        "Close tab",
+                        "Ctrl+W",
+                        Command::CloseDataTab,
+                    )];
                     self.overlay = Some(Overlay::Context(ContextMenu::new(x, y, items)));
                 }
             }
@@ -4171,15 +5271,11 @@ impl App {
             self.scroll_ai_output(dir as i64 * 3);
             return;
         }
-        if self.nav == NavTab::Query
-            && self.layout.results.is_some_and(|r| in_rect(r, x, y))
-        {
+        if self.nav == NavTab::Query && self.layout.results.is_some_and(|r| in_rect(r, x, y)) {
             self.scroll_results(dir as i64 * 3);
             return;
         }
-        if self.nav == NavTab::Data
-            && self.layout.data_grid.is_some_and(|r| in_rect(r, x, y))
-        {
+        if self.nav == NavTab::Data && self.layout.data_grid.is_some_and(|r| in_rect(r, x, y)) {
             self.scroll_data(dir as i64 * 3);
             return;
         }
@@ -4195,9 +5291,7 @@ impl App {
             self.scroll_lower_selection(dir);
             return;
         }
-        if self.nav == NavTab::Backups
-            && self.layout.jobs_list.is_some_and(|r| in_rect(r, x, y))
-        {
+        if self.nav == NavTab::Backups && self.layout.jobs_list.is_some_and(|r| in_rect(r, x, y)) {
             let len = self.data.backup_jobs.len();
             if len > 0 {
                 self.jobs_sel =
@@ -4211,15 +5305,17 @@ impl App {
             SidebarTab::Objects => {
                 let len = self.schema.as_ref().map(|s| s.tables.len()).unwrap_or(0);
                 if len > 0 {
-                    self.sidebar_obj_sel =
-                        (self.sidebar_obj_sel as i64 + dir as i64).clamp(0, len as i64 - 1) as usize;
+                    self.sidebar_obj_sel = (self.sidebar_obj_sel as i64 + dir as i64)
+                        .clamp(0, len as i64 - 1)
+                        as usize;
                 }
             }
             SidebarTab::Saved => {
                 let len = self.data.snippets.len();
                 if len > 0 {
-                    self.sidebar_saved_sel =
-                        (self.sidebar_saved_sel as i64 + dir as i64).clamp(0, len as i64 - 1) as usize;
+                    self.sidebar_saved_sel = (self.sidebar_saved_sel as i64 + dir as i64)
+                        .clamp(0, len as i64 - 1)
+                        as usize;
                 }
             }
         }
@@ -4229,7 +5325,9 @@ impl App {
         let Some(outcome) = self.outcome.as_ref() else {
             return;
         };
-        let active = self.active_result.min(outcome.results.len().saturating_sub(1));
+        let active = self
+            .active_result
+            .min(outcome.results.len().saturating_sub(1));
         let Some(res) = outcome.results.get(active) else {
             return;
         };
@@ -4246,7 +5344,8 @@ impl App {
     }
 
     fn scroll_data(&mut self, delta: i64) {
-        if self.data_tabs.is_empty() {
+        if self.focus == Focus::DataEdit || self.data_tabs.is_empty() {
+            // Do not move the grid cursor underneath an open inline editor.
             return;
         }
         let idx = self.active_data_tab.min(self.data_tabs.len() - 1);
@@ -4259,7 +5358,27 @@ impl App {
     }
 
     fn handle_main_hit(&mut self, hit: Hit, x: u16, y: u16, double: bool) {
+        let edit_bar_hit = matches!(
+            hit,
+            Hit::CellEditSave | Hit::CellEditCancel | Hit::CellEditNull | Hit::CellEditFocus
+        );
+        if self.focus == Focus::DataEdit && !edit_bar_hit {
+            // Clicking anywhere outside the edit bar is an explicit cancel of
+            // the unsaved draft (never an implicit write).
+            self.cancel_cell_edit();
+        }
         match hit {
+            Hit::CellEditSave => self.commit_cell_edit(),
+            Hit::CellEditCancel => self.cancel_cell_edit(),
+            Hit::CellEditNull => {
+                self.focus = Focus::DataEdit;
+                self.toggle_cell_edit_null();
+            }
+            Hit::CellEditFocus => {
+                if self.cell_edit.is_some() {
+                    self.focus = Focus::DataEdit;
+                }
+            }
             Hit::Nav(tab) => self.switch_nav(tab),
             Hit::HeaderConnection => self.open_header_connection_menu(x, y),
             Hit::HeaderVault => self.open_vault_menu(x, y),
@@ -4277,12 +5396,12 @@ impl App {
                 self.sidebar_section = SidebarSection::Lower;
             }
             Hit::Table(key) => {
-                if let Some(schema) = self.schema.as_ref() {
-                    if let Some(pos) = schema.tables.iter().position(|t| t.key() == key) {
-                        self.sidebar_obj_sel = pos;
-                        let table = schema.tables[pos].clone();
-                        self.open_table(table);
-                    }
+                if let Some(schema) = self.schema.as_ref()
+                    && let Some(pos) = schema.tables.iter().position(|t| t.key() == key)
+                {
+                    self.sidebar_obj_sel = pos;
+                    let table = schema.tables[pos].clone();
+                    self.open_table(table);
                 }
             }
             Hit::Snippet(id) => {
@@ -4350,7 +5469,7 @@ impl App {
                 self.nav = NavTab::Data;
                 self.focus = Focus::DataGrid;
                 if double {
-                    self.open_record_from_data();
+                    self.start_cell_edit();
                 }
             }
             Hit::JobRow(i) => {
@@ -4411,7 +5530,11 @@ impl App {
         if len > 0 && self.active_result >= len {
             self.active_result = len - 1;
         }
-        if let Some(res) = self.outcome.as_ref().and_then(|o| o.results.get(self.active_result)) {
+        if let Some(res) = self
+            .outcome
+            .as_ref()
+            .and_then(|o| o.results.get(self.active_result))
+        {
             let rows = res.rows.len();
             let cols = res.columns.len();
             for cur in &mut self.result_cursors[..len] {
@@ -4460,6 +5583,12 @@ impl App {
                     f.name.insert_str(text);
                     f.error = None;
                 }
+                Overlay::Settings(f) => {
+                    if let Some(input) = f.active_input_mut() {
+                        input.insert_str(text);
+                        f.error = None;
+                    }
+                }
                 Overlay::Palette(p) => {
                     p.input.insert_str(text);
                     p.refresh();
@@ -4479,6 +5608,13 @@ impl App {
                     self.focus = Focus::Editor;
                 }
             }
+            Focus::DataEdit => {
+                if let Some(edit) = self.cell_edit.as_mut() {
+                    edit.set_null = false;
+                    let flat = text.replace(['\r', '\n', '\t'], " ");
+                    edit.input.insert_str(&flat);
+                }
+            }
             Focus::DataFilter => {
                 if let Some(tab) = self.data_tabs.get_mut(self.active_data_tab) {
                     tab.filter_input.insert_str(text);
@@ -4491,8 +5627,3 @@ impl App {
         }
     }
 }
-
-
-
-
-

@@ -74,7 +74,9 @@ pub fn draw_grid(
     }
 
     // --- Column widths ----------------------------------------------------
-    let last_num = spec.start_row_number.saturating_add(rows_len.saturating_sub(1));
+    let last_num = spec
+        .start_row_number
+        .saturating_add(rows_len.saturating_sub(1));
     let num_w = last_num.to_string().len().max(2) as u16;
     let gutter_w = num_w + 2;
     if area.width <= gutter_w + 3 {
@@ -86,7 +88,7 @@ pub fn draw_grid(
     let mut headers = Vec::with_capacity(ncols);
     for (j, name) in spec.columns.iter().enumerate() {
         let h = header_text(name, spec.sort);
-        widths[j] = display_width(&h).min(MAX_COL_W).max(MIN_COL_W);
+        widths[j] = display_width(&h).clamp(MIN_COL_W, MAX_COL_W);
         headers.push(h);
     }
     for (ri, row) in spec.rows.iter().enumerate() {
@@ -106,13 +108,13 @@ pub fn draw_grid(
     let chunk_w: Vec<usize> = widths.iter().map(|w| w + 3).collect();
 
     let mut numeric = vec![false; ncols];
-    for j in 0..ncols {
+    for (j, is_numeric) in numeric.iter_mut().enumerate() {
         for row in spec.rows.iter().take(40) {
-            if let Some(cell) = row.get(j) {
-                if !cell.is_null() {
-                    numeric[j] = cell.kind == CellKind::Number;
-                    break;
-                }
+            if let Some(cell) = row.get(j)
+                && !cell.is_null()
+            {
+                *is_numeric = cell.kind == CellKind::Number;
+                break;
             }
         }
     }
@@ -166,7 +168,10 @@ pub fn draw_grid(
         area.y,
         num_w,
         "#",
-        Style::default().fg(C_FAINT).bg(header_bg).add_modifier(bold()),
+        Style::default()
+            .fg(C_FAINT)
+            .bg(header_bg)
+            .add_modifier(bold()),
     );
     put_raw(
         buf,
@@ -187,20 +192,19 @@ pub fn draw_grid(
             let vis_w = cw.min(area.right().saturating_sub(chunk_x) as usize) as u16;
             let sorted = matches!(spec.sort, Some((col, _)) if col == spec.columns[j].as_str());
             let style = if sorted {
-                Style::default().fg(C_ACCENT).bg(header_bg).add_modifier(bold())
+                Style::default()
+                    .fg(C_ACCENT)
+                    .bg(header_bg)
+                    .add_modifier(bold())
             } else {
-                Style::default().fg(C_MUTED).bg(header_bg).add_modifier(bold())
+                Style::default()
+                    .fg(C_MUTED)
+                    .bg(header_bg)
+                    .add_modifier(bold())
             };
             let inner = (vis_w.saturating_sub(2) as usize).min(widths[j]);
             if inner > 0 {
-                put(
-                    buf,
-                    chunk_x + 1,
-                    area.y,
-                    inner as u16,
-                    &headers[j],
-                    style,
-                );
+                put(buf, chunk_x + 1, area.y, inner as u16, &headers[j], style);
             }
             if (cw - 1) < area.right().saturating_sub(chunk_x) as usize {
                 put_raw(
@@ -259,18 +263,24 @@ pub fn draw_grid(
     }
 
     // --- Rows -------------------------------------------------------------
-    let mut y = area.y + 1;
-    for r in 0..visible_rows {
+    for (r, y) in (0..visible_rows).zip(area.y + 1..area.bottom()) {
         let abs = spec.cursor.top_row + r;
-        if abs >= rows_len || y >= area.bottom() {
+        if abs >= rows_len {
             break;
         }
         let row = &spec.rows[abs];
-        let base_bg = if abs % 2 == 0 { C_PANEL } else { C_ROW_ALT };
+        let base_bg = if abs.is_multiple_of(2) {
+            C_PANEL
+        } else {
+            C_ROW_ALT
+        };
         set_bg(buf, Rect::new(area.x, y, area.width, 1), base_bg);
         let row_selected = abs == spec.cursor.row;
         let num_style = if row_selected && spec.focused {
-            Style::default().fg(C_ACCENT).bg(base_bg).add_modifier(bold())
+            Style::default()
+                .fg(C_ACCENT)
+                .bg(base_bg)
+                .add_modifier(bold())
         } else {
             Style::default().fg(C_FAINT).bg(base_bg)
         };
@@ -301,7 +311,11 @@ pub fn draw_grid(
             let vis_w = cw.min(avail) as u16;
             let cell_selected = row_selected && j == spec.cursor.col;
             let cell_bg = if cell_selected {
-                if spec.focused { C_SELECT_BRIGHT } else { C_SELECT }
+                if spec.focused {
+                    C_SELECT_BRIGHT
+                } else {
+                    C_SELECT
+                }
             } else {
                 base_bg
             };
@@ -309,34 +323,34 @@ pub fn draw_grid(
                 set_bg(buf, Rect::new(chunk_x, y, vis_w, 1), cell_bg);
             }
             let inner = (vis_w.saturating_sub(2) as usize).min(widths[j]);
-            if inner > 0 {
-                if let Some(cell) = row.get(j) {
-                    let inline = cell_inline(cell);
-                    let fitted = fit(&inline, inner);
-                    let mut style = match cell.kind {
-                        CellKind::Null => Style::default().fg(C_FAINT).add_modifier(Modifier::ITALIC),
-                        CellKind::Number => Style::default().fg(C_CYAN),
-                        CellKind::Blob => Style::default().fg(C_PURPLE),
-                        CellKind::Text => Style::default().fg(C_TEXT),
-                    }
-                    .bg(cell_bg);
-                    if cell_selected && spec.focused {
-                        style = style.fg(match cell.kind {
-                            CellKind::Null => C_MUTED,
-                            CellKind::Number => C_CYAN,
-                            CellKind::Blob => C_PURPLE,
-                            CellKind::Text => Color::Rgb(255, 255, 255),
-                        });
-                        style = style.add_modifier(bold());
-                    }
-                    let w = display_width(&fitted).min(inner);
-                    let x = if numeric[j] {
-                        chunk_x + 1 + (inner - w) as u16
-                    } else {
-                        chunk_x + 1
-                    };
-                    put_raw(buf, x, y, inner as u16, &fitted, style);
+            if inner > 0
+                && let Some(cell) = row.get(j)
+            {
+                let inline = cell_inline(cell);
+                let fitted = fit(&inline, inner);
+                let mut style = match cell.kind {
+                    CellKind::Null => Style::default().fg(C_FAINT).add_modifier(Modifier::ITALIC),
+                    CellKind::Number => Style::default().fg(C_CYAN),
+                    CellKind::Blob => Style::default().fg(C_PURPLE),
+                    CellKind::Text => Style::default().fg(C_TEXT),
                 }
+                .bg(cell_bg);
+                if cell_selected && spec.focused {
+                    style = style.fg(match cell.kind {
+                        CellKind::Null => C_MUTED,
+                        CellKind::Number => C_CYAN,
+                        CellKind::Blob => C_PURPLE,
+                        CellKind::Text => Color::Rgb(255, 255, 255),
+                    });
+                    style = style.add_modifier(bold());
+                }
+                let w = display_width(&fitted).min(inner);
+                let x = if numeric[j] {
+                    chunk_x + 1 + (inner - w) as u16
+                } else {
+                    chunk_x + 1
+                };
+                put_raw(buf, x, y, inner as u16, &fitted, style);
             }
             if (cw - 1) < avail {
                 put_raw(
@@ -362,7 +376,6 @@ pub fn draw_grid(
             });
             used += cw;
         }
-        y += 1;
     }
     info
 }

@@ -20,6 +20,8 @@ pub struct Input {
     pub value: String,
     pub cursor: usize, // char index
     pub masked: bool,
+    /// Maximum byte length enforced by `insert_str`.
+    pub max_bytes: usize,
 }
 
 impl Input {
@@ -28,6 +30,7 @@ impl Input {
             value: String::new(),
             cursor: 0,
             masked,
+            max_bytes: MAX_INPUT_BYTES,
         }
     }
 
@@ -38,7 +41,15 @@ impl Input {
             value,
             cursor,
             masked,
+            max_bytes: MAX_INPUT_BYTES,
         }
+    }
+
+    /// Override the insertion cap (used by the inline cell editor, which allows
+    /// larger values than single-line connection/form inputs).
+    pub fn with_limit(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
+        self
     }
 
     pub fn set(&mut self, value: impl Into<String>) {
@@ -70,11 +81,11 @@ impl Input {
     }
 
     /// Insert text, flattening newlines/tabs to spaces and dropping other
-    /// control characters. Single-line inputs are capped at 8 KiB so an
-    /// accidental huge paste cannot grow a name/filter/prompt without bound.
+    /// control characters. Single-line inputs are capped (8 KiB by default) so
+    /// an accidental huge paste cannot grow a name/filter/prompt without bound.
     /// Returns the number of inserted chars.
     pub fn insert_str(&mut self, text: &str) -> usize {
-        let allowed = MAX_INPUT_BYTES.saturating_sub(self.value.len());
+        let allowed = self.max_bytes.saturating_sub(self.value.len());
         let mut cleaned = String::new();
         for ch in text.chars() {
             let ch = match ch {
@@ -263,11 +274,7 @@ impl Input {
         if self.masked {
             self.cursor
         } else {
-            self.value
-                .chars()
-                .take(self.cursor)
-                .map(char_width)
-                .sum()
+            self.value.chars().take(self.cursor).map(char_width).sum()
         }
     }
 }
@@ -279,7 +286,7 @@ impl Drop for Input {
 }
 
 pub fn char_width(c: char) -> usize {
-    UnicodeWidthChar::width(c).unwrap_or(0).max(0)
+    UnicodeWidthChar::width(c).unwrap_or(0)
 }
 
 pub fn str_width(s: &str) -> usize {
@@ -453,13 +460,12 @@ impl TextEditor {
         if anchor == cursor {
             return None;
         }
-        let (a, b) = if anchor.row < cursor.row
-            || (anchor.row == cursor.row && anchor.col <= cursor.col)
-        {
-            (anchor, cursor)
-        } else {
-            (cursor, anchor)
-        };
+        let (a, b) =
+            if anchor.row < cursor.row || (anchor.row == cursor.row && anchor.col <= cursor.col) {
+                (anchor, cursor)
+            } else {
+                (cursor, anchor)
+            };
         Some((a, b))
     }
 
@@ -909,11 +915,12 @@ impl TextEditor {
             0
         } else {
             let line = &self.lines[self.row];
-            let first_non_ws = line
-                .chars()
-                .take_while(|c| *c == ' ' || *c == '\t')
-                .count();
-            if self.col == first_non_ws { 0 } else { first_non_ws }
+            let first_non_ws = line.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+            if self.col == first_non_ws {
+                0
+            } else {
+                first_non_ws
+            }
         };
         self.apply_move(self.row, target, extend);
         self.preferred_col = None;
@@ -993,8 +1000,7 @@ impl TextEditor {
 
         if text_width > 0 {
             let cx = self.cursor_visual_col();
-            let cursor_w = self
-                .lines[self.row]
+            let cursor_w = self.lines[self.row]
                 .chars()
                 .nth(self.col)
                 .map(char_width)
@@ -1355,6 +1361,16 @@ mod tests {
         assert!(inp.value.len() > MAX_INPUT_BYTES - 4);
         // Still valid UTF-8 by construction.
         assert!(inp.value.chars().all(|c| c == '界'));
+    }
+
+    #[test]
+    fn input_with_limit_allows_larger_cell_edits() {
+        let mut inp = Input::new(false).with_limit(100_000);
+        let chunk = "x".repeat(90_000);
+        assert_eq!(inp.insert_str(&chunk), 90_000);
+        assert_eq!(inp.value.len(), 90_000);
+        assert_eq!(inp.insert_str(&"y".repeat(20_000)), 10_000);
+        assert_eq!(inp.value.len(), 100_000);
     }
 
     #[test]

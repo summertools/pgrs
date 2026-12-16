@@ -22,9 +22,7 @@ use tokio::process::Command;
 use zeroize::Zeroize;
 
 use crate::sql::{quote_ident, sql_text_literal, to_hex};
-use crate::vault::{
-    BackupFormat, BackupJob, ConnectionConfig, DbKind, Schedule, expand_tilde,
-};
+use crate::vault::{BackupFormat, BackupJob, ConnectionConfig, DbKind, Schedule, expand_tilde};
 
 // ---------------------------------------------------------------------------
 // Scheduling
@@ -60,10 +58,10 @@ pub fn next_daily_timestamp(now_dt: DateTime<Local>, hour: u8, minute: u8) -> i6
         let Some(naive) = date.and_hms_opt(hour as u32, minute as u32, 0) else {
             continue;
         };
-        if let Some(dt) = Local.from_local_datetime(&naive).earliest() {
-            if dt.timestamp() > now_dt.timestamp() {
-                return dt.timestamp();
-            }
+        if let Some(dt) = Local.from_local_datetime(&naive).earliest()
+            && dt.timestamp() > now_dt.timestamp()
+        {
+            return dt.timestamp();
         }
     }
     now_dt.timestamp().saturating_add(24 * 3600)
@@ -83,7 +81,8 @@ pub fn format_local_ts(ts: i64, fmt: &str) -> String {
 }
 
 pub fn format_local_ts_opt(ts: Option<i64>, fmt: &str) -> String {
-    ts.map(|t| format_local_ts(t, fmt)).unwrap_or_else(|| "—".to_string())
+    ts.map(|t| format_local_ts(t, fmt))
+        .unwrap_or_else(|| "—".to_string())
 }
 
 /// "in 4m", "in 2h", "just now" style relative time for the UI.
@@ -187,9 +186,7 @@ fn parse_archive_rest(rest: &str, exts: &[&str]) -> Option<(u64, u32)> {
     }
     let ts: u64 = rest[..8].parse::<u64>().ok()? * 1_000_000 + rest[9..15].parse::<u64>().ok()?;
     let tail = &rest[15..];
-    let Some((stem_tail, ext)) = tail.rsplit_once('.') else {
-        return None;
-    };
+    let (stem_tail, ext) = tail.rsplit_once('.')?;
     if !exts.contains(&ext) {
         return None;
     }
@@ -206,7 +203,12 @@ fn parse_archive_rest(rest: &str, exts: &[&str]) -> Option<(u64, u32)> {
 
 /// Keep only the newest `keep` archives belonging to this job. `keep == 0`
 /// means keep everything. Returns the number of files deleted.
-pub fn apply_retention(directory: &Path, prefix: &str, kind: DbKind, keep: u32) -> Result<usize, String> {
+pub fn apply_retention(
+    directory: &Path,
+    prefix: &str,
+    kind: DbKind,
+    keep: u32,
+) -> Result<usize, String> {
     if keep == 0 {
         return Ok(0);
     }
@@ -234,14 +236,17 @@ pub fn apply_retention(directory: &Path, prefix: &str, kind: DbKind, keep: u32) 
         }
         archives.push((ts, seq, name.to_string()));
     }
-    archives.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+    archives.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
     let mut deleted = 0;
     for (_, _, name) in archives.into_iter().skip(keep as usize) {
         let path = directory.join(&name);
         match fs::remove_file(&path) {
             Ok(()) => deleted += 1,
             Err(e) => {
-                return Err(format!("Could not remove old backup {}: {e}", path.display()));
+                return Err(format!(
+                    "Could not remove old backup {}: {e}",
+                    path.display()
+                ));
             }
         }
     }
@@ -374,20 +379,25 @@ fn prepare_target(req: &BackupRequest) -> Result<PreparedTarget, String> {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            let Some(rest) = name.strip_prefix(&ts_prefix) else { continue };
+            let Some(rest) = name.strip_prefix(&ts_prefix) else {
+                continue;
+            };
             if rest.starts_with('.') {
                 seq = seq.max(1);
-            } else if let Some(num_part) = rest.strip_prefix('-') {
-                if let Some((digits, _)) = num_part.split_once('.') {
-                    if let Ok(n) = digits.parse::<u32>() {
-                        seq = seq.max(n.saturating_add(1));
-                    }
-                }
+            } else if let Some(num_part) = rest.strip_prefix('-')
+                && let Some((digits, _)) = num_part.split_once('.')
+                && let Ok(n) = digits.parse::<u32>()
+            {
+                seq = seq.max(n.saturating_add(1));
             }
         }
     }
     let final_path = loop {
-        let suffix = if seq == 0 { String::new() } else { format!("-{seq}") };
+        let suffix = if seq == 0 {
+            String::new()
+        } else {
+            format!("-{seq}")
+        };
         let candidate = dir.join(format!("{ts_prefix}{suffix}.{ext}"));
         if !candidate.exists() {
             break candidate;
@@ -493,7 +503,9 @@ fn sqlite_snapshot(source: &Path, target: &PreparedTarget) -> Result<(), String>
         .query_row("PRAGMA integrity_check", [], |row| row.get(0))
         .map_err(|e| format!("Cannot verify SQLite snapshot: {e}"))?;
     if !integrity.eq_ignore_ascii_case("ok") {
-        return Err(format!("SQLite snapshot failed integrity_check: {integrity}"));
+        return Err(format!(
+            "SQLite snapshot failed integrity_check: {integrity}"
+        ));
     }
     Ok(())
 }
@@ -568,7 +580,8 @@ fn sqlite_dump(source: &Path, target: &PreparedTarget) -> Result<(), String> {
                 .map_err(|e| format!("SQLite dump failed for {}: {e}", obj.name))?;
             let mut v = Vec::new();
             for r in mapped {
-                let (name, hidden) = r.map_err(|e| format!("SQLite dump failed for {}: {e}", obj.name))?;
+                let (name, hidden) =
+                    r.map_err(|e| format!("SQLite dump failed for {}: {e}", obj.name))?;
                 if hidden == 0 {
                     v.push(name);
                 }
@@ -578,19 +591,22 @@ fn sqlite_dump(source: &Path, target: &PreparedTarget) -> Result<(), String> {
         if cols.is_empty() {
             continue;
         }
-        let col_list = cols.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ");
-        let select_sql = format!(
-            "SELECT {} FROM {}",
-            col_list,
-            quote_ident(&obj.name)
-        );
+        let col_list = cols
+            .iter()
+            .map(|c| quote_ident(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let select_sql = format!("SELECT {} FROM {}", col_list, quote_ident(&obj.name));
         let mut stmt = conn
             .prepare(&select_sql)
             .map_err(|e| format!("SQLite dump failed for {}: {e}", obj.name))?;
         let mut rows = stmt
             .query([])
             .map_err(|e| format!("SQLite dump failed for {}: {e}", obj.name))?;
-        while let Some(row) = rows.next().map_err(|e| format!("SQLite dump failed for {}: {e}", obj.name))? {
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| format!("SQLite dump failed for {}: {e}", obj.name))?
+        {
             let mut vals = Vec::with_capacity(cols.len());
             for i in 0..cols.len() {
                 let v = row
@@ -626,14 +642,15 @@ fn sqlite_dump(source: &Path, target: &PreparedTarget) -> Result<(), String> {
             .unwrap_or(0);
         if has_seq > 0 {
             let mut seq_rows: Vec<(String, i64)> = Vec::new();
-            if let Ok(mut stmt) = conn.prepare("SELECT name, seq FROM sqlite_sequence ORDER BY name") {
-                if let Ok(mut rows) = stmt.query([]) {
-                    while let Ok(Some(row)) = rows.next() {
-                        let name: String = row.get(0).unwrap_or_default();
-                        let seq: i64 = row.get(1).unwrap_or(0);
-                        if auto_tables.iter().any(|t| *t == name) {
-                            seq_rows.push((name, seq));
-                        }
+            if let Ok(mut stmt) =
+                conn.prepare("SELECT name, seq FROM sqlite_sequence ORDER BY name")
+                && let Ok(mut rows) = stmt.query([])
+            {
+                while let Ok(Some(row)) = rows.next() {
+                    let name: String = row.get(0).unwrap_or_default();
+                    let seq: i64 = row.get(1).unwrap_or(0);
+                    if auto_tables.iter().any(|t| *t == name) {
+                        seq_rows.push((name, seq));
                     }
                 }
             }
@@ -667,7 +684,10 @@ fn io_err(e: std::io::Error) -> String {
     format!("Backup write failed: {e}")
 }
 
-fn finalize_target(mut target: PreparedTarget, req: &BackupRequest) -> Result<(PathBuf, u64, String), String> {
+fn finalize_target(
+    mut target: PreparedTarget,
+    req: &BackupRequest,
+) -> Result<(PathBuf, u64, String), String> {
     // Flush the archive to disk, then atomically publish. `pg_dump` closes our
     // pre-created file handle before running, so reopen when needed.
     let file = match target.temp.take() {
@@ -675,9 +695,12 @@ fn finalize_target(mut target: PreparedTarget, req: &BackupRequest) -> Result<(P
         None => File::open(&target.temp_path)
             .map_err(|e| format!("Could not open temporary archive for sync: {e}"))?,
     };
-    file.sync_all().map_err(|e| format!("Could not sync archive: {e}"))?;
+    file.sync_all()
+        .map_err(|e| format!("Could not sync archive: {e}"))?;
     drop(file);
-    let size = fs::metadata(&target.temp_path).map(|m| m.len()).unwrap_or(0);
+    let size = fs::metadata(&target.temp_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
     fs::rename(&target.temp_path, &target.final_path).map_err(|e| {
         format!(
             "Could not move archive into place ({}): {e}",
@@ -841,7 +864,9 @@ async fn postgres_backup(req: &BackupRequest) -> Result<(PathBuf, u64, String), 
     }
     env.clear();
     cmd.env_remove("PGSERVICE");
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
     cmd.kill_on_drop(true);
     let output = cmd
         .output()
@@ -857,7 +882,9 @@ async fn postgres_backup(req: &BackupRequest) -> Result<(PathBuf, u64, String), 
         };
         return Err(format!("pg_dump failed: {msg}"));
     }
-    let size = fs::metadata(&target.temp_path).map(|m| m.len()).unwrap_or(0);
+    let size = fs::metadata(&target.temp_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
     if size == 0 {
         return Err("pg_dump produced an empty archive".to_string());
     }
@@ -967,8 +994,14 @@ mod tests {
         assert_eq!(slug("中文", "db"), "db");
         assert_eq!(slug("a--b  c", "x"), "a-b-c");
         let exts = archive_extensions(DbKind::Sqlite);
-        assert_eq!(parse_archive_rest("20261216-180000.sqlite", exts), Some((20261216180000, 0)));
-        assert_eq!(parse_archive_rest("20261216-180000-12.sql", exts), Some((20261216180000, 12)));
+        assert_eq!(
+            parse_archive_rest("20261216-180000.sqlite", exts),
+            Some((20261216180000, 0))
+        );
+        assert_eq!(
+            parse_archive_rest("20261216-180000-12.sql", exts),
+            Some((20261216180000, 12))
+        );
         assert_eq!(parse_archive_rest("20261216-180000.dump", exts), None);
         assert_eq!(parse_archive_rest("not-a-date.sql", exts), None);
         assert_eq!(parse_archive_rest("20261216-180000-x.sql", exts), None);
@@ -986,7 +1019,10 @@ mod tests {
             next_run_after(1000, Schedule::EveryMinutes { minutes: 0 }),
             Some(1060)
         );
-        let now = Local.with_ymd_and_hms(2026, 1, 15, 10, 30, 0).single().unwrap();
+        let now = Local
+            .with_ymd_and_hms(2026, 1, 15, 10, 30, 0)
+            .single()
+            .unwrap();
         let next = next_daily_timestamp(now, 11, 0);
         let next_dt = Local.timestamp_opt(next, 0).single().unwrap();
         assert_eq!((next_dt.hour(), next_dt.minute()), (11, 0));
@@ -1006,7 +1042,13 @@ mod tests {
         let db = dir.path().join("app.db");
         create_sample_db(&db);
         let out_dir = dir.path().join("backups");
-        let job = make_job("abcdef123456", "Nightly", &out_dir, BackupFormat::Snapshot, 5);
+        let job = make_job(
+            "abcdef123456",
+            "Nightly",
+            &out_dir,
+            BackupFormat::Snapshot,
+            5,
+        );
         let req = sqlite_req(&db, &out_dir, &job);
         let (file, size, msg) = sqlite_backup_blocking(&req).unwrap();
         assert!(file.exists());
@@ -1016,7 +1058,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
         let conn = Connection::open(&file).unwrap();
         let count: i64 = conn
@@ -1029,7 +1074,11 @@ mod tests {
         let _ = fk;
         // Triggers/views/indexes exist in the snapshot.
         let views: i64 = conn
-            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger'", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(views, 1);
         // No temp files left behind.
@@ -1047,7 +1096,13 @@ mod tests {
         let db = dir.path().join("app.db");
         create_sample_db(&db);
         let out_dir = dir.path().join("backups");
-        let job = make_job("abcdef123456", "Dump Job", &out_dir, BackupFormat::SqlDump, 5);
+        let job = make_job(
+            "abcdef123456",
+            "Dump Job",
+            &out_dir,
+            BackupFormat::SqlDump,
+            5,
+        );
         let req = sqlite_req(&db, &out_dir, &job);
         let (file, _size, _msg) = sqlite_backup_blocking(&req).unwrap();
         assert_eq!(file.extension().unwrap(), "sql");
@@ -1063,15 +1118,25 @@ mod tests {
         let conn = Connection::open(&restored).unwrap();
         conn.execute_batch(&dump).unwrap();
         let nulls: i64 = conn
-            .query_row("SELECT COUNT(*) FROM users WHERE note IS NULL", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM users WHERE note IS NULL", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(nulls, 1);
         let nul_hex: String = conn
-            .query_row("SELECT hex(note) FROM users WHERE name = '张三'", [], |r| r.get(0))
+            .query_row(
+                "SELECT hex(note) FROM users WHERE name = '张三'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(nul_hex, "006E756C"); // NUL + "nul" preserved via CAST(X'...' AS TEXT)
         let gen_len: i64 = conn
-            .query_row("SELECT generated_len FROM users WHERE name = 'Zero'", [], |r| r.get(0))
+            .query_row(
+                "SELECT generated_len FROM users WHERE name = 'Zero'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(gen_len, 4);
         let logs: i64 = conn
@@ -1079,13 +1144,23 @@ mod tests {
             .unwrap();
         // The source already had 4 log rows (3 fired by the trigger when the
         // sample data was created + 1 seeded). Restoring must add exactly zero.
-        assert_eq!(logs, 4, "trigger must not fire while restoring existing rows");
+        assert_eq!(
+            logs, 4,
+            "trigger must not fire while restoring existing rows"
+        );
         // Trigger works after restore.
-        conn.execute("INSERT INTO users (name) VALUES ('New')", []).unwrap();
-        let logs: i64 = conn.query_row("SELECT COUNT(*) FROM logs", [], |r| r.get(0)).unwrap();
+        conn.execute("INSERT INTO users (name) VALUES ('New')", [])
+            .unwrap();
+        let logs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM logs", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(logs, 5);
         let seq: i64 = conn
-            .query_row("SELECT seq FROM sqlite_sequence WHERE name = 'users'", [], |r| r.get(0))
+            .query_row(
+                "SELECT seq FROM sqlite_sequence WHERE name = 'users'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(seq, 4);
     }
@@ -1096,13 +1171,23 @@ mod tests {
         let db = dir.path().join("app.db");
         create_sample_db(&db);
         let out_dir = dir.path().join("backups");
-        let job = make_job("abcdef123456", "Retain", &out_dir, BackupFormat::Snapshot, 2);
+        let job = make_job(
+            "abcdef123456",
+            "Retain",
+            &out_dir,
+            BackupFormat::Snapshot,
+            2,
+        );
         let req = sqlite_req(&db, &out_dir, &job);
 
         // Unrelated files, including one with a similar prefix.
         fs::create_dir_all(&out_dir).unwrap();
         fs::write(out_dir.join("notes.txt"), "keep me").unwrap();
-        fs::write(out_dir.join("demo_db_retain_zzzzzz_20200101-000000.sqlite"), "other job").unwrap();
+        fs::write(
+            out_dir.join("demo_db_retain_zzzzzz_20200101-000000.sqlite"),
+            "other job",
+        )
+        .unwrap();
 
         let mut files = Vec::new();
         for _ in 0..4 {
@@ -1127,7 +1212,13 @@ mod tests {
         assert!(!files[0].exists());
         assert!(!files[1].exists());
 
-        let deleted = apply_retention(&out_dir, &format!("{}_", archive_prefix("Demo DB", &job)), DbKind::Sqlite, 1).unwrap();
+        let deleted = apply_retention(
+            &out_dir,
+            &format!("{}_", archive_prefix("Demo DB", &job)),
+            DbKind::Sqlite,
+            1,
+        )
+        .unwrap();
         assert_eq!(deleted, 1);
         assert!(files[3].exists());
         assert!(!files[2].exists());
@@ -1136,7 +1227,13 @@ mod tests {
     #[test]
     fn missing_source_or_bad_directory_reports_clean_error() {
         let dir = tempfile::tempdir().unwrap();
-        let job = make_job("abcdef123456", "Missing", &dir.path().join("out"), BackupFormat::Snapshot, 3);
+        let job = make_job(
+            "abcdef123456",
+            "Missing",
+            &dir.path().join("out"),
+            BackupFormat::Snapshot,
+            3,
+        );
         let req = sqlite_req(&dir.path().join("nope.db"), &dir.path().join("out"), &job);
         let err = sqlite_backup_blocking(&req).unwrap_err();
         assert!(err.contains("Cannot read SQLite database"), "{err}");
@@ -1159,7 +1256,13 @@ mod tests {
         let db = dir.path().join("app.db");
         create_sample_db(&db);
         let out_dir = dir.path().join("out");
-        let job = make_job("abcdef123456", "Async Job", &out_dir, BackupFormat::Snapshot, 3);
+        let job = make_job(
+            "abcdef123456",
+            "Async Job",
+            &out_dir,
+            BackupFormat::Snapshot,
+            3,
+        );
         let req = sqlite_req(&db, &out_dir, &job);
         let outcome = run_backup(req).await;
         assert!(outcome.ok, "{}", outcome.message);
@@ -1181,8 +1284,14 @@ mod tests {
         assert!(args.contains(&"/tmp/x y.dump".to_string()));
         assert!(args.contains(&"alice".to_string()));
         let env = pg_dump_env(&conn);
-        assert!(env.iter().any(|(k, v)| k == "PGPASSWORD" && v == "p@ss word"));
-        assert!(env.iter().any(|(k, v)| k == "PGSSLMODE" && v == "verify-full"));
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == "PGPASSWORD" && v == "p@ss word")
+        );
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == "PGSSLMODE" && v == "verify-full")
+        );
         let args = pg_dump_args(&conn, BackupFormat::SqlDump, Path::new("/tmp/x.sql"));
         assert!(args.contains(&"--format=plain".to_string()));
     }

@@ -6,10 +6,11 @@
 //! current SQL and the user's question/error text are placed in the prompt.
 //! Child processes run in a fresh temporary working directory without a shell.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
@@ -84,19 +85,50 @@ fn find_in_path(program: &str) -> Option<PathBuf> {
         if is_executable(&candidate) {
             return Some(candidate);
         }
+        #[cfg(windows)]
+        {
+            let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".into());
+            for ext in pathext.split(';').filter(|e| !e.is_empty()) {
+                let candidate = dir.join(format!("{program}{ext}"));
+                if is_executable(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
     }
     None
 }
 
-/// Detect locally installed AI CLIs by scanning `PATH`.
-pub fn detect_tools() -> Vec<ToolInfo> {
+/// Detect locally installed AI CLIs by scanning `PATH`. An explicit path
+/// override replaces PATH lookup for that tool (if it is not executable the
+/// tool is reported unavailable rather than silently falling back).
+pub fn detect_tools_with_overrides(overrides: &BTreeMap<String, String>) -> Vec<ToolInfo> {
     ToolKind::ALL
         .into_iter()
-        .map(|kind| ToolInfo {
-            kind,
-            path: find_in_path(kind.name()),
+        .map(|kind| {
+            let override_path = overrides
+                .get(kind.key())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            let path = match override_path {
+                Some(path) => {
+                    if is_executable(&path) {
+                        Some(path)
+                    } else {
+                        None
+                    }
+                }
+                None => find_in_path(kind.name()),
+            };
+            ToolInfo { kind, path }
         })
         .collect()
+}
+
+/// Detect tools using PATH only (no overrides).
+pub fn detect_tools() -> Vec<ToolInfo> {
+    detect_tools_with_overrides(&BTreeMap::new())
 }
 
 #[derive(Clone, Debug)]
@@ -354,6 +386,13 @@ pub struct PromptContext<'a> {
     pub sql: &'a str,
     pub error: Option<&'a str>,
     pub question: &'a str,
+    /// Privacy switches controlled from Settings. Omitted sections are not
+    /// merely hidden from the UI — their text is never placed in the prompt.
+    pub include_schema: bool,
+    pub include_sql: bool,
+    pub include_error: bool,
+    pub schema_max_chars: usize,
+    pub extra_instructions: &'a str,
 }
 
 fn clip_chars(text: &str, max_chars: usize) -> String {
@@ -372,24 +411,41 @@ pub fn build_prompt(action: AiAction, ctx: &PromptContext<'_>) -> String {
          Answer concisely and accurately. Do not use tools or modify files; reply with text only.\n",
     );
     p.push_str(&format!("Database engine: {}\n\n", ctx.engine));
-    p.push_str("Database schema (tables, views and columns):\n");
-    let schema = clip_chars(ctx.schema.trim(), 12_000);
-    if schema.is_empty() {
-        p.push_str("-- schema not available\n");
-    } else {
-        p.push_str(&schema);
+
+    if ctx.include_schema {
+        p.push_str("Database schema (tables, views and columns):\n");
+        let schema = clip_chars(ctx.schema.trim(), ctx.schema_max_chars.max(1000));
+        if schema.is_empty() {
+            p.push_str("-- schema not available\n");
+        } else {
+            p.push_str(&schema);
+            p.push('\n');
+        }
         p.push('\n');
-    }
-    p.push_str("\nCurrent SQL editor content:\n```sql\n");
-    let sql = ctx.sql.trim();
-    if sql.is_empty() {
-        p.push_str("-- (empty)\n");
     } else {
-        p.push_str(&clip_chars(sql, 12_000));
-        p.push('\n');
+        p.push_str(
+            "Database schema: omitted by user settings. Do not assume specific table or column names; \
+             if schema details are required, say what is needed.\n\n",
+        );
     }
-    p.push_str("```\n");
-    if let Some(err) = ctx.error {
+
+    if ctx.include_sql {
+        p.push_str("Current SQL editor content:\n```sql\n");
+        let sql = ctx.sql.trim();
+        if sql.is_empty() {
+            p.push_str("-- (empty)\n");
+        } else {
+            p.push_str(&clip_chars(sql, 12_000));
+            p.push('\n');
+        }
+        p.push_str("```\n");
+    } else {
+        p.push_str("Current SQL editor content: omitted by user settings.\n");
+    }
+
+    if ctx.include_error
+        && let Some(err) = ctx.error
+    {
         let err = err.trim();
         if !err.is_empty() {
             p.push_str("\nLast execution error:\n```\n");
@@ -397,6 +453,14 @@ pub fn build_prompt(action: AiAction, ctx: &PromptContext<'_>) -> String {
             p.push_str("\n```\n");
         }
     }
+
+    let extra = ctx.extra_instructions.trim();
+    if !extra.is_empty() {
+        p.push_str("\nAdditional user instructions:\n");
+        p.push_str(&clip_chars(extra, 1_000));
+        p.push('\n');
+    }
+
     p.push_str("\nTask:\n");
     match action {
         AiAction::Ask => {
@@ -429,10 +493,17 @@ pub fn build_prompt(action: AiAction, ctx: &PromptContext<'_>) -> String {
             );
         }
     }
-    p.push_str(
-        "\n\nOnly reference tables and columns that exist in the provided schema unless the user explicitly asks to create new objects. \
-         Return only the SQL statement(s) inside the ```sql block, without placeholders.\n",
-    );
+    p.push_str("\n\n");
+    if ctx.include_schema {
+        p.push_str(
+            "Only reference tables and columns that exist in the provided schema unless the user explicitly asks to create new objects. ",
+        );
+    } else {
+        p.push_str(
+            "Do not invent schema details; if the request depends on tables or columns that were not provided, explain what is needed. ",
+        );
+    }
+    p.push_str("Return only the SQL statement(s) inside the ```sql block, without placeholders.\n");
     p
 }
 
@@ -469,7 +540,11 @@ pub fn extract_sql(output: &str) -> Option<String> {
         )
     };
     // Prefer explicitly SQL-labelled blocks (the last one, usually the final answer).
-    if let Some((_, content)) = blocks.iter().rev().find(|(l, c)| is_sql_lang(l) && !c.trim().is_empty()) {
+    if let Some((_, content)) = blocks
+        .iter()
+        .rev()
+        .find(|(l, c)| is_sql_lang(l) && !c.trim().is_empty())
+    {
         return Some(content.trim().to_string());
     }
     // Otherwise accept an unlabelled/generic block only if it looks like SQL.
@@ -478,7 +553,9 @@ pub fn extract_sql(output: &str) -> Option<String> {
         if content_trim.is_empty() {
             continue;
         }
-        if (lang.is_empty() || lang == "text" || lang == "txt") && crate::sql::looks_like_sql(content_trim) {
+        if (lang.is_empty() || lang == "text" || lang == "txt")
+            && crate::sql::looks_like_sql(content_trim)
+        {
             return Some(content_trim.to_string());
         }
     }
@@ -509,6 +586,7 @@ pub async fn run_and_stream(
     prompt: String,
     run_id: u64,
     mut cancel: oneshot::Receiver<()>,
+    timeout: Duration,
     tx: mpsc::UnboundedSender<AiUpdate>,
 ) {
     let started = Instant::now();
@@ -525,7 +603,11 @@ pub async fn run_and_stream(
     let workdir = match tempfile::Builder::new().prefix("pgrs-ai-").tempdir() {
         Ok(d) => d,
         Err(e) => {
-            let _ = tx.send(finish(false, None, Some(format!("Could not create AI working directory: {e}"))));
+            let _ = tx.send(finish(
+                false,
+                None,
+                Some(format!("Could not create AI working directory: {e}")),
+            ));
             return;
         }
     };
@@ -533,7 +615,11 @@ pub async fn run_and_stream(
     let mut cmd = Command::new(&program);
     cmd.args(&spec.args)
         .current_dir(workdir.path())
-        .stdin(if spec.stdin_prompt { Stdio::piped() } else { Stdio::null() })
+        .stdin(if spec.stdin_prompt {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("NO_COLOR", "1")
@@ -560,20 +646,24 @@ pub async fn run_and_stream(
             let _ = tx.send(finish(
                 false,
                 None,
-                Some(format!("Could not start {} ({}): {e}", tool.name(), program.display())),
+                Some(format!(
+                    "Could not start {} ({}): {e}",
+                    tool.name(),
+                    program.display()
+                )),
             ));
             return;
         }
     };
 
-    if spec.stdin_prompt {
-        if let Some(mut stdin) = child.stdin.take() {
-            // If the child exits early (e.g. auth error) a broken pipe is fine;
-            // the real error arrives via stderr/exit status.
-            let bytes = prompt.into_bytes();
-            let _ = stdin.write_all(&bytes).await;
-            let _ = stdin.shutdown().await;
-        }
+    if spec.stdin_prompt
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        // If the child exits early (e.g. auth error) a broken pipe is fine;
+        // the real error arrives via stderr/exit status.
+        let bytes = prompt.into_bytes();
+        let _ = stdin.write_all(&bytes).await;
+        let _ = stdin.shutdown().await;
     }
 
     let stdout = child.stdout.take();
@@ -623,6 +713,18 @@ pub async fn run_and_stream(
             let _ = tx.send(finish(false, None, Some("Cancelled".to_string())));
             return;
         }
+        _ = tokio::time::sleep(timeout.max(Duration::from_millis(1))) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            out_task.abort();
+            err_task.abort();
+            let _ = tx.send(finish(
+                false,
+                None,
+                Some(format!("Timed out after {}s", timeout.as_secs().max(1))),
+            ));
+            return;
+        }
         res = child.wait() => res,
     };
     // Wait for the stdout reader so every chunk is queued before Done.
@@ -644,7 +746,11 @@ pub async fn run_and_stream(
             let _ = tx.send(finish(false, status.code(), Some(msg)));
         }
         Err(e) => {
-            let _ = tx.send(finish(false, None, Some(format!("{} failed: {e}", tool.name()))));
+            let _ = tx.send(finish(
+                false,
+                None,
+                Some(format!("{} failed: {e}", tool.name())),
+            ));
         }
     }
 }
@@ -709,6 +815,11 @@ mod tests {
             sql: "SELECT * FROM users",
             error: Some("SQLite error: no such column: nmae"),
             question: "Fix the typo",
+            include_schema: true,
+            include_sql: true,
+            include_error: true,
+            schema_max_chars: 12_000,
+            extra_instructions: "",
         };
         let prompt = build_prompt(AiAction::Fix, &ctx);
         assert!(prompt.contains("Database engine: SQLite"));
@@ -718,9 +829,74 @@ mod tests {
         assert!(prompt.contains("```sql"));
         let prompt = build_prompt(
             AiAction::Ask,
-            &PromptContext { question: "List the tables", sql: "", error: None, ..ctx },
+            &PromptContext {
+                question: "List the tables",
+                sql: "",
+                error: None,
+                ..ctx
+            },
         );
         assert!(prompt.contains("List the tables"));
+    }
+
+    #[test]
+    fn prompt_respects_privacy_switches_and_extra_instructions() {
+        let ctx = PromptContext {
+            engine: "SQLite",
+            schema: "TABLE secret_table (ssn TEXT)",
+            sql: "SELECT ssn FROM secret_table",
+            error: Some("SQLite error: near secret_table: syntax error"),
+            question: "How do I group rows?",
+            include_schema: false,
+            include_sql: false,
+            include_error: false,
+            schema_max_chars: 12_000,
+            extra_instructions: "Prefer explicit JOIN syntax.",
+        };
+        let prompt = build_prompt(AiAction::Ask, &ctx);
+        assert!(!prompt.contains("secret_table"), "{prompt}");
+        assert!(!prompt.contains("ssn"), "{prompt}");
+        assert!(!prompt.contains("syntax error"), "{prompt}");
+        assert!(prompt.contains("omitted by user settings"), "{prompt}");
+        assert!(prompt.contains("Prefer explicit JOIN syntax."), "{prompt}");
+        assert!(prompt.contains("Do not invent schema details"), "{prompt}");
+
+        // Even when error switching is on, schema text is bounded by the setting.
+        let ctx2 = PromptContext {
+            schema: &"x".repeat(5000),
+            schema_max_chars: 1000,
+            include_schema: true,
+            include_sql: true,
+            include_error: true,
+            extra_instructions: "",
+            ..ctx
+        };
+        let prompt = build_prompt(AiAction::Ask, &ctx2);
+        assert!(
+            prompt.len() < 4000,
+            "schema should be clipped to the configured limit"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tool_detection_honours_explicit_executable_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = write_script(dir.path(), "my-opencode", "#!/bin/sh\nexit 0\n");
+        let mut overrides = BTreeMap::new();
+        overrides.insert("opencode".to_string(), fake.to_string_lossy().into_owned());
+        overrides.insert(
+            "claude".to_string(),
+            "/definitely/missing/claude".to_string(),
+        );
+        let tools = detect_tools_with_overrides(&overrides);
+        let opencode = tools.iter().find(|t| t.kind == ToolKind::Opencode).unwrap();
+        assert_eq!(opencode.path.as_deref(), Some(fake.as_path()));
+        let claude = tools.iter().find(|t| t.kind == ToolKind::Claude).unwrap();
+        assert!(
+            claude.path.is_none(),
+            "invalid override must not fall back to PATH"
+        );
     }
 
     #[test]
@@ -770,7 +946,16 @@ mod tests {
         );
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (_cancel_tx, cancel_rx) = oneshot::channel();
-        run_and_stream(ToolKind::Opencode, script, "hello".into(), 7, cancel_rx, tx).await;
+        run_and_stream(
+            ToolKind::Opencode,
+            script,
+            "hello".into(),
+            7,
+            cancel_rx,
+            Duration::from_secs(30),
+            tx,
+        )
+        .await;
         let mut text = String::new();
         let mut done = None;
         while let Some(upd) = rx.recv().await {
@@ -802,7 +987,16 @@ mod tests {
         );
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (_cancel_tx, cancel_rx) = oneshot::channel();
-        run_and_stream(ToolKind::Claude, script, "hello".into(), 1, cancel_rx, tx).await;
+        run_and_stream(
+            ToolKind::Claude,
+            script,
+            "hello".into(),
+            1,
+            cancel_rx,
+            Duration::from_secs(30),
+            tx,
+        )
+        .await;
         let mut done = None;
         while let Some(upd) = rx.recv().await {
             if let AiUpdate::Done { result, .. } = upd {
@@ -811,7 +1005,7 @@ mod tests {
         }
         let done = done.unwrap();
         assert!(!done.ok);
-        assert_eq!(done.exit_code, Some(3));
+        assert_eq!(done.exit_code, Some(3), "error={:?}", done.error);
         assert!(done.error.unwrap().contains("auth failed"));
 
         // Cancellation path.
@@ -824,11 +1018,14 @@ mod tests {
             "hello".into(),
             2,
             cancel_rx,
+            Duration::from_secs(30),
             tx,
         ));
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         let _ = cancel_tx.send(());
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), handle).await.unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), handle)
+            .await
+            .unwrap();
         let mut done = None;
         while let Some(upd) = rx.recv().await {
             if let AiUpdate::Done { result, .. } = upd {
@@ -838,6 +1035,37 @@ mod tests {
         let done = done.unwrap();
         assert!(!done.ok);
         assert!(done.error.unwrap().contains("Cancelled"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn slow_tool_times_out_and_is_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_script(dir.path(), "slow", "#!/bin/sh\nsleep 5\necho late\n");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let started = std::time::Instant::now();
+        run_and_stream(
+            ToolKind::Claude,
+            script,
+            "hello".into(),
+            9,
+            cancel_rx,
+            Duration::from_millis(150),
+            tx,
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let mut done = None;
+        while let Some(upd) = rx.recv().await {
+            if let AiUpdate::Done { result, .. } = upd {
+                done = Some(result);
+            }
+        }
+        let done = done.unwrap();
+        assert!(!done.ok);
+        let err = done.error.unwrap();
+        assert!(err.contains("Timed out"), "{err}");
     }
 
     #[tokio::test]
@@ -850,6 +1078,7 @@ mod tests {
             "hello".into(),
             3,
             cancel_rx,
+            Duration::from_secs(30),
             tx,
         )
         .await;

@@ -1,11 +1,11 @@
 # pgrs
 
 > 一个安全、优雅的终端 PostgreSQL / SQLite 客户端，使用 Rust 编写。  
-> 连接配置与 SQL 片段全部加密保存在本地；支持鼠标 + 键盘、表数据浏览、SQL 片段、本地 AI 助手（opencode / Claude Code / Codex CLI）以及定时自动备份。
+> 连接配置与 SQL 片段全部加密保存在本地；支持鼠标 + 键盘、表数据浏览与内联编辑、SQL 片段、可选启用的本地 AI 助手（opencode / Claude Code / Codex CLI，默认关闭）以及定时自动备份。
 
 ```
- pgrs   Query  Data  Backups  ● Demo SQLite · SQLite            ✦ AI  ◆ Vault
- CONNECTIONS       + │ ▶ Run  Save  ✦ AI  Clear  ⟳ Schema   F5 run · F2 AI
+ pgrs   Query  Data  Backups  ● Demo SQLite · SQLite         ✦ AI off  ◆ Vault
+ CONNECTIONS       + │ ▶ Run  Save  Clear  ⟳ Schema      F5 run · Ctrl+S save
 ▌● Demo SQLite       │╭ SQL Editor · SQLite ─────────────── Ln 1, Col 1 ╮
                      ││ 1│ SELECT id, name, balance FROM users ...        │
    Objects    Saved  │╰───────────────────────────────────────────────────╯
@@ -25,10 +25,11 @@
 - **两种数据库**：SQLite（内置捆绑 SQLite，无需系统安装）与 PostgreSQL（纯 Rust `tokio-postgres` + rustls TLS 证书校验）。
 - **SQL 编辑器**：语法高亮、行号、自动缩进、撤销/重做、鼠标拖选、选区复制、水平滚动、多语句执行、错误定位到具体语句。
 - **结果表格**：固定表头与行号、列宽自适应、整列横向滚动、数字右对齐、NULL / BLOB 样式、单元格复制 / 整行 TSV 复制、行详情弹窗、多结果集标签页、大结果自动截断保护。
-- **表数据浏览器**：只读浏览表 / 视图，100 行分页，点击表头或在选中列按 `s` 切换升序 / 降序 / 不排序，按 `f` 输入 SQL `WHERE` 条件过滤，支持多标签页与刷新。
+- **表数据浏览器**：只读浏览或直接编辑表单元格（表视图有独立标记）；每页 50 / 100 / 200 / 500 行可配置；点击表头或在选中列按 `s` 切换升序 / 降序 / 不排序，按 `f` 输入 `WHERE` 条件过滤，支持多标签页与刷新。
+- **内联单元格编辑**：在 Data 中用 `Enter` / `e` / 双击单元格，或右键菜单 `Edit cell…` 开始编辑；编辑栏支持 `Enter` 保存、`Esc` 取消、`F8` 切换 NULL、`Ctrl+U` 清空草稿，以及鼠标点击 `Save` / `Cancel` / `NULL`。只有按保存才会写入数据库；失败时保留草稿并重新打开编辑栏。视图、无主键表与 BLOB 单元格只读。
 - **SQL 片段**：`Ctrl+S` 保存当前编辑器 SQL；左侧 `Saved` 列表按回车加载（不丢撤销历史，`Ctrl+Z` 可恢复之前的编辑器内容）；同名保存即更新；`d` 删除需确认。
 - **查询历史**：最多保留最近 200 条（加密存储），`Ctrl+P → Query history` 打开，回车载入编辑器。
-- **本地 AI 助手**：自动检测 `PATH` 上的 `opencode`、`claude`（Claude Code）、`codex`（Codex CLI）。支持自由提问（Ask）、解释 SQL（Explain）、优化 SQL（Optimize）、修复上次错误（Fix）；`F3` 或 `Insert SQL F3` 把回复中的 ```` ```sql ```` 代码块写回编辑器（可撤销）。
+- **本地 AI 助手（默认关闭）**：`Cmd+,`（或 `Ctrl+,` / `F9`）打开 Settings 启用并详细配置：选择工具、为每个工具设置独立二进制路径、分别控制是否发送 schema / 当前 SQL / 上次错误、schema 字符上限、请求超时（10–600 秒）、额外指令与数据页大小。启用后自动检测 `opencode`、`claude`（Claude Code）、`codex`（Codex CLI），支持 Ask / Explain / Optimize / Fix；`F3` 把回复中的 ```` ```sql ```` 代码块写回编辑器（可撤销）。
 - **自动备份任务**：按「每 N 分钟 / 每天 HH:MM / 仅手动」执行，备份到指定文件夹：
   - SQLite：一致性在线备份快照（`PRAGMA integrity_check` 验证）或可移植 SQL dump（可直接用 `sqlite3 new.db < file.sql` 恢复）。
   - PostgreSQL：通过 `pg_dump` 生成 custom 归档（`.dump`）或 plain SQL（`.sql`）。
@@ -63,7 +64,10 @@ cargo build --release
 
 1. **创建保险库**：首次启动会要求设置主密码（至少 8 位，需输入两次）。密码用于 Argon2id 派生密钥，**没有找回机制**，请存入密码管理器。
 2. **添加连接**：鼠标点击左侧 `+ Add connection`（或 `F4` 聚焦侧栏后按 `a`）。
-   - SQLite：填写名称，保持类型为 SQLite，填写已有数据库文件路径（支持 `~/...`）。文件必须存在，不会静默创建空库。
+   - SQLite：填写名称，保持类型为 SQLite，填写数据库文件路径（支持 `~/...`）。
+     - 文件已存在：直接打开（没有额外的确认步骤）。
+     - 文件不存在但父文件夹存在：点击保存后先弹出**二次确认**（默认选中 Cancel，不会误触创建）；确认后才会创建全新的空数据库并连接。已有文件永远不会被覆盖；父文件夹不存在时直接报校验错误，不会隐式创建目录。
+     - “测试连接”/`Ctrl+T` 永远不会创建文件；对缺失路径会提示用保存来创建。
    - PostgreSQL：Tab 到 `TYPE`，按 `→` 或空格切换为 PostgreSQL，填写 Host / Port / Database / User / Password，选择 SSL 模式（`disable` / `prefer` / `require (verify)`）。`Ctrl+T` 可测试连接，错误会内联显示在表单底部。
    - 保存后自动连接并加载 schema。
 3. **写 SQL 并按 `F5`**（或点击 `▶ Run` / `Ctrl+Enter`，取决于终端是否透传 Ctrl+Enter）。`F5` 是最可靠的执行键。
@@ -86,10 +90,11 @@ python3 scripts/seed_demo.py /tmp/pgrs-demo.db
 | 按键 | 动作 |
 | --- | --- |
 | `Ctrl+P` | 命令面板（动作 / 连接 / 片段 / 表 / 备份任务） |
+| `Cmd+,` / `Ctrl+,` / `F9` | 打开 Settings（AI 助手默认关闭；`Cmd+,` 取决于终端是否透传 Super 键） |
 | `Alt+1` / `Alt+2` / `Alt+3` | 切换 Query / Data / Backups（在支持时 `Ctrl+1/2/3` 也可用；很多终端不会发送 Ctrl+数字） |
 | `F1` | 帮助与快捷键 |
-| `F2` | 打开 / 关闭 AI 助手抽屉 |
-| `F3` | 将上一次 AI 回复里的 SQL 代码块插入编辑器（可撤销） |
+| `F2` | AI 已启用时打开 / 关闭 AI 抽屉；未启用时打开 Settings 引导启用 |
+| `F3` | 将上一次 AI 回复里的 SQL 代码块插入编辑器（可撤销；AI 未启用时拒绝） |
 | `F4` | 聚焦 / 离开左侧边栏 |
 | `F5` | Query 中执行 SQL（焦点在编辑器或结果时）；Data 中刷新当前页 |
 | `F6` | 刷新数据库 schema |
@@ -129,18 +134,25 @@ python3 scripts/seed_demo.py /tmp/pgrs-demo.db
 | --- | --- |
 | `F4` → `Tab` → 方向键 → `Enter` | 在 Objects 中选择表 / 视图打开新标签页（也可直接鼠标点击左侧表名） |
 | 方向键 / `h j k l`、`PgUp/PgDn`、`g/G` | 移动单元格 / 翻页 / 首末行 |
-| `Enter` 或 `o` | 查看当前行详情 |
-| `y` / `Y` | 复制当前单元格 / 当前行 |
+| `Enter` / `e` / 双击单元格 | 开始内联编辑当前单元格（仅限有主键的表，非 BLOB 值） |
+| 右键单元格 | 菜单：`Edit cell…` / `Row details` / `Copy cell` / `Copy row` |
+| `o` | 查看当前行详情（只读，包含所有字段） |
+| 编辑中：`Enter` / `Esc` | 保存修改 / 取消草稿（`Save` / `Cancel` 按钮同效） |
+| 编辑中：`F8` 或点击 `NULL` | 在文本值与 SQL NULL 之间切换（NULL 状态下直接键入会切回文本） |
+| 编辑中：`Ctrl+U` | 清空草稿（NULL 状态下同时切回文本） |
+| 编辑中：点击编辑栏外 | 取消草稿（不会隐式保存） |
+| `y` / `Y` | 复制当前单元格 / 当前行（TSV） |
 | `f` 或 `/` | 编辑 `WHERE` 过滤表达式（回车或 Tab 应用，Esc 取消） |
 | `s` 或点击列标题 | 升序 → 降序 → 不排序（重置到第 1 页） |
 | `[` / `]` | 上一页 / 下一页 |
-| `r` | 重新加载当前页（应用当前过滤与排序） |
+| `r` | 重新加载当前页（应用当前过滤与排序；会取消未保存的编辑草稿） |
 | `Ctrl+←` / `Ctrl+→` | 切换数据标签页 |
 | `Ctrl+W` | 关闭当前数据标签页（也可点击标签上的 `×`） |
 | `Esc` | 返回 Query 工作区 |
 
-> 数据浏览器是**只读**的。修改数据请在 SQL 编辑器里执行 `INSERT/UPDATE/DELETE`。
+> 表数据编辑是**受控的单单元格 UPDATE**：用当前行所有主键列的原始值作为 `WHERE` 条件，并要求恰好影响 1 行；SQLite 使用绑定参数，PostgreSQL 使用转义后的 `E'...'` 字面量与带引号标识符。视图、没有主键的表、BLOB 单元格以及超过 100,000 字节的值会被拒绝并说明原因。每次只允许一个保存请求在途；成功后自动刷新当前页。若约束冲突 / 类型错误 / 行已被删除，界面显示错误并保留草稿供修正。`Update` 会触发表的触发器与约束，且单条语句不包在显式事务中。
 > 过滤框直接拼入 `WHERE (<你的表达式>)`；它不提供权限隔离，请只写你本来就有权限执行的查询。
+> 每页行数在 Settings 的 `DATA PAGE SIZE` 中选择（50 / 100 / 200 / 500，新打开的标签页生效）。
 
 ### 侧栏（Sidebar 聚焦）
 
@@ -163,13 +175,28 @@ python3 scripts/seed_demo.py /tmp/pgrs-demo.db
 | `d` 或 `Delete` | 删除任务（确认；只删除任务，不删除已生成的归档文件） |
 | 鼠标 | 点击行选择，双击编辑；工具栏按钮：New / Run / Edit / Pause / Delete |
 
-### AI 抽屉
+### AI 抽屉（默认关闭）
+
+> AI 助手默认完全关闭：不会探测工具用于启动、不会提示、不会启动任何子进程，头部显示 `✦ AI off`，编辑器工具栏不出现 AI 按钮，`F3` 也会拒绝插入。请先用 `Cmd+,` / `Ctrl+,` / `F9` 打开 Settings 并启用。
+
+Settings 中可配置：
+
+| 配置项 | 说明 |
+| --- | --- |
+| `AI ASSISTANT` | Enabled / Disabled（默认 Disabled） |
+| `TOOL` | opencode / Claude Code / Codex CLI；显示当前是否可用 |
+| `BINARY OVERRIDE` | 为当前工具指定绝对路径或 `~/...` 可执行文件覆盖 `PATH` 探测；需为普通可执行文件，每个工具分别保存 |
+| `CONTEXT: SCHEMA` / `CONTEXT: SQL` / `CONTEXT: LAST ERROR` | 是否把对应上下文放入提示词；关闭的段落根本不进入提示词（不是仅隐藏界面） |
+| `SCHEMA CHAR LIMIT` | schema 上下文字符上限（1000–100000，默认 12000） |
+| `TIMEOUT (SECONDS)` | 单次 AI 请求超时（10–600 秒，默认 120）；超时会终止子进程并报错 |
+| `EXTRA INSTRUCTIONS` | 附加给 AI 的简短风格 / 方言说明（最多 500 字符） |
+| `DATA PAGE SIZE` | 表数据浏览器每页行数：50 / 100 / 200 / 500（默认 100） |
 
 | 按键 / 操作 | 动作 |
 | --- | --- |
-| `F2` | 打开（自动检测工具）并聚焦输入框 / 关闭抽屉 |
-| 输入问题后 `Enter` | Ask：把问题连同当前上下文发送给选中的 AI 工具 |
-| 点击 `Explain` / `Optimize` / `Fix` | 直接针对当前编辑器 SQL / 上次错误执行对应任务 |
+| `F2` | AI 已启用时打开（自动检测工具）并聚焦输入框 / 关闭抽屉；未启用时打开 Settings |
+| 输入问题后 `Enter` | Ask：把问题连同当前启用的上下文发送给选中的 AI 工具 |
+| 点击 `Explain` / `Optimize` / `Fix` | 直接针对当前编辑器 SQL / 上次错误执行对应任务；需要对应上下文开关处于 Included（`Fix` 需要 SQL 与 Last error 都开启） |
 | `↑↓`、`PgUp/PgDn`、鼠标滚轮 | 当输入框聚焦时滚动 AI 回复（手动向上滚动后流式输出不会强行拉回底部，除非回到底部） |
 | `F3` 或 `Insert SQL F3` 按钮 | 将回复中最后一个 SQL 代码块替换进编辑器，焦点回到编辑器，`Ctrl+Z` 可撤销 |
 | `Stop` | 取消正在运行的本地 CLI 进程 |
@@ -193,11 +220,15 @@ python3 scripts/seed_demo.py /tmp/pgrs-demo.db
 - 锁定（`Ctrl+P → Lock vault` 或点击右上角 `◆ Vault → Lock vault`）会立即关闭数据库会话、丢弃内存中的解密数据并清空编辑器，重新进入需要主密码。有备份在运行时禁止锁定，避免任务状态丢失。
 - **没有后门、没有找回机制、没有云端同步**。忘记主密码 = 数据无法恢复（可以删除 `vault.pgv` 重新开始，但旧数据永久丢失）。
 
-保险库中保存的内容：连接配置（主机 / 端口 / 库 / 用户 / 密码 / SSL 模式 / SQLite 路径）、SQL 片段、备份任务定义与最近一次运行结果、最多 200 条查询历史、上次使用的连接和 AI 工具偏好。
+保险库中保存的内容：连接配置（主机 / 端口 / 库 / 用户 / 密码 / SSL 模式 / SQLite 路径）、SQL 片段、备份任务定义与最近一次运行结果、最多 200 条查询历史、上次使用的连接，以及 Settings（AI 开关 / 工具路径 / 上下文开关 / 限额 / 超时 / 额外指令、数据页大小）。
 
 ### 数据库连接
 
-- **SQLite**：以读写模式打开已有文件；若文件只读则回退为只读模式并在连接成功后提示。不会使用 `CREATE` 标志静默建库；非数据库文件会被拒绝。`busy_timeout = 5s`。
+- **SQLite**：以读写模式打开已有文件；若文件只读则回退为只读模式并在连接成功后提示。非数据库文件会被拒绝。`busy_timeout = 5s`。
+  - 已有路径直接打开，没有额外确认；缺失路径绝不隐式创建。
+  - 新建流程为两步：保存连接时发现路径不存在 → 保留已填写的表单并弹出确认（默认 `Cancel`，文案明确显示目标路径）→ 只有显式确认后才创建。取消会恢复表单原样且磁盘无任何变化。
+  - 创建使用 `OpenOptions::create_new(true)` + `0600` 权限，从文件系统层面保证不会覆盖竞态中出现的已有文件；随后执行 `VACUUM` 写入合法 SQLite 头部，任何失败都会删除刚创建的文件并回到表单显示原因。父文件夹必须已存在，不会自动 `mkdir`；以目录分隔符结尾的路径会被拒绝。
+- **内联单元格编辑**：见上方“表数据浏览器”。编辑只针对已有行，要求表有主键且所有主键列在当前页可读；视图、无主键表、BLOB 值（包括 BLOB 主键）与超长值（> 100,000 字节）在客户端即被拒绝。SQLite 用绑定参数，PostgreSQL 用 `quote_ident` 加 `E'...'` 转义（反斜杠、单引号、NUL 处理）并检查恰好影响 1 行；保存前若行数据已被刷新 / 修改则拒绝提交。NUL 字节不会被写入文本单元格。
 - **PostgreSQL**：
   - 密码仅用于建立连接，不写入日志，不出现在进程参数中。
   - TLS 使用 rustls，信任 WebPKI 公共根证书 + 系统证书库；`prefer` / `require (verify)` 都会验证证书与主机名，**不会**在证书校验失败时静默降级为明文。连接本地无 TLS 的服务器请显式选择 `disable`。
@@ -206,14 +237,17 @@ python3 scripts/seed_demo.py /tmp/pgrs-demo.db
 
 ### AI 助手
 
+- **默认关闭、显式启用**：`AiSettings::default().enabled = false`。未启用时不会为了使用而探测 CLI、不会构建提示词或启动子进程；头部显示 `✦ AI off`，工具栏隐藏 AI 按钮；`F2` 只打开 Settings，`F3` / Explain / Optimize / Fix / Ask 均拒绝并说明原因。旧版保险库没有 AI 设置字段也能正常加载（保持关闭）。
+- **配置保存在加密保险库中**：Settings（`Cmd+,` / `Ctrl+,` / `F9`）可调整启用状态、首选工具、每个工具独立的二进制覆盖路径、三个上下文发送开关、schema 字符上限、超时、额外指令与数据页大小。二进制覆盖必须是绝对路径或 `~/...` 的普通可执行文件，非法路径在保存时内联报错。
+- **上下文最小化且可关闭**：schema 摘要、当前编辑器 SQL、最近一次失败错误各自有独立开关；关闭的段落在构造提示词时直接省略（不会发送后再隐藏）。`Explain` / `Optimize` / `Fix` 需要 SQL 上下文，`Fix` 还需要错误上下文，缺失时在启动任何进程前拒绝。schema 文本按配置的上限截断。
 - pgrs 不内置任何 API Key，也不直接调用模型 API。它只调用你机器上**已经安装并登录**的本地 CLI：
   - `opencode run --agent plan --format default`（读取 stdin 提示词；`plan` 为内置只读规划代理）
   - `claude -p --output-format text --no-session-persistence --tools ""`（读取 stdin；`--tools ""` 禁用 Claude Code 的所有工具，仅做文本问答）
   - `codex exec --skip-git-repo-check --sandbox read-only --color never <prompt>`
-- 子进程在全新空临时目录中运行，不经过 shell（`Command::new` 直接传参数，无命令注入面）；退出 / 取消时清理临时目录并终止子进程。
+- 子进程在全新空临时目录中运行，不经过 shell（`Command::new` 直接传参数，无命令注入面）；退出 / 取消 / 超时都会终止子进程并清理临时目录。同一时间只允许一个 AI 请求在途；`Stop` 可随时取消。
 - 环境变量中会移除 `PGSERVICE`、`PGPASSWORD`、`PGSERVICEFILE`、`DATABASE_URL`、`POSTGRES_PASSWORD`、`MYSQL_PWD`，避免把数据库凭据泄漏给 AI CLI；AI 服务自身的认证变量（如 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`）保留以便 CLI 工作。
-- **发送给 AI 的内容只有**：数据库引擎名、schema 摘要（表 / 视图 / 列名 / 类型）、当前编辑器 SQL、最近一次失败的错误信息、你的问题或预设任务指令。**不包含**数据库密码、连接密码、查询结果行数据或保险库内容。
-- 是否发送完全由你触发：只有点击按钮、按回车或执行 Explain/Optimize/Fix 时才会启动 CLI。输出在抽屉中流式显示，ANSI 控制序列会被清理；单个回复上限 200,000 字节。
+- **发送给 AI 的内容只有**：数据库引擎名、已启用开关的 schema 摘要 / 当前编辑器 SQL / 最近一次失败错误、你的问题或预设任务指令以及额外指令。**不包含**数据库密码、连接密码、查询结果行数据或保险库内容。
+- 是否发送完全由你触发：只有点击按钮、按回车或执行 Explain/Optimize/Fix 时才会启动 CLI。输出在抽屉中流式显示，ANSI 控制序列会被清理；单个回复上限 200,000 字节。请求超过 Settings 中的 `TIMEOUT` 会被终止并显示超时错误。
 
 ### 备份
 
@@ -262,31 +296,42 @@ python3 scripts/seed_demo.py /tmp/pgrs-demo.db
 ## 开发与测试
 
 ```bash
-cargo test                 # 单元测试 + 无头 UI/交互测试；默认跳过实时 PostgreSQL 测试
-cargo build --release
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets      # 单元测试 + 无头 UI/交互测试；默认跳过实时 PostgreSQL 测试
+cargo build --release --locked
 ```
 
-测试覆盖（默认运行约 70+ 个用例，耗时 < 1 秒）：
+测试覆盖（默认运行 90 个用例，耗时 < 1 秒）：
 
-- `src/vault.rs`：加解密往返、错误密码、头部 / 密文篡改、文件权限、恶意 KDF 参数、损坏文件、密码规则、Debug 脱敏。
-- `src/sql.rs`：语句分割（字符串、注释、PostgreSQL dollar-quote、SQLite `CREATE TRIGGER ... BEGIN ... END`）、高亮 span 连续性。
+- `src/vault.rs`：加解密往返、错误密码、头部 / 密文篡改、文件权限、恶意 KDF 参数、损坏文件、密码规则、Debug 脱敏、旧设置兼容。
+- `src/sql.rs`：语句分割（字符串、注释、PostgreSQL dollar-quote、SQLite `CREATE TRIGGER ... BEGIN ... END`）、高亮 span 连续性、PostgreSQL 字面量转义。
 - `src/editor.rs`：多行编辑、撤销合并与独立撤销边界、选择、Unicode 宽度光标定位、鼠标拖选、自动缩进、输入上限。
-- `src/db/sqlite.rs`：建 schema、查询、多语句、DML 影响行数、触发器、错误定位、行/字节截断、分页过滤排序、只读 / 非数据库文件拒绝。
+- `src/db/sqlite.rs`：建 schema、查询、多语句、DML 影响行数、触发器、错误定位、行/字节截断、分页过滤排序、只读 / 非数据库文件拒绝、`create_database`（有效头部 / `0600` / 不覆盖已有文件 / 不创建父目录）、内联 `update_cell`（单行 / NULL / 复合主键 / UNIQUE 冲突 / 过期主键 / 视图与无主键拒绝 / NUL 拒绝）。
+- `src/forms.rs`：连接表单校验（含缺失 SQLite 文件的两步计划）、Settings 表单（默认关闭、上下文开关、限额 / 超时 / 额外指令校验、每个工具的路径覆盖）、备份表单、片段校验。
 - `src/backup.rs`：快照一致性与 `integrity_check`、SQL dump 恢复到全新库（触发器 / 生成列 / NUL / 非法 UTF-8 / 序列）、保留策略、调度时间计算、临时文件清理、`pg_dump` 参数 / 环境构造。
-- `src/ai.rs`：ANSI / UTF-8 跨分块清理、SQL 代码块提取、提示词内容、参数构造、伪 CLI 的流式输出 / 失败 / 取消 / 启动失败。
-- `src/forms.rs` / `src/ui.rs` 等：连接表单、备份表单、片段校验、命令面板过滤、取整 / 换行工具。
-- `tests/ui.rs`（9 个）：用 ratatui `TestBackend` 驱动真实 `App` 与 `ui::draw`，覆盖 80×24 / 100×30 / 140×42 三种尺寸下的所有工作区与所有弹窗渲染、点击表头 / 标签 / 单元格、双击行详情、右键菜单、命令面板、过滤 / 排序 / 分页、快捷键、真实 SQLite 备份任务与调度、锁屏设置 / 错误密码 / 解锁流程、AI 插入 SQL 与撤销。
-- `tests/postgres_live.rs`（6 个，需显式启用）：真实 PostgreSQL 连接、TLS 证书校验（信任与拒绝）、类型读取、多语句 / 错误 DETAIL、10,000 行截断后连接仍可用、表浏览分页过滤、`pg_dump` 自定义归档 / SQL dump / 保留策略 / 失败清理，以及 App 级别的数据浏览与备份任务。
+- `src/ai.rs`：ANSI / UTF-8 跨分块清理、SQL 代码块提取、提示词内容、隐私开关裁剪 schema / SQL / 错误、限制截断、工具路径覆盖探测、参数构造、伪 CLI 的流式输出 / 失败 / 取消 / 超时 / 启动失败。
+- `tests/ui.rs`（14 个）：用 ratatui `TestBackend` 驱动真实 `App` 与 `ui::draw`，覆盖 80×24 / 100×30 / 140×42 三种尺寸下的所有工作区与所有弹窗渲染、点击表头 / 标签 / 单元格、双击、右键菜单、命令面板、过滤 / 排序 / 分页、快捷键、真实 SQLite 备份任务与调度、锁屏设置 / 错误密码 / 解锁流程、AI 插入 SQL 与撤销；新增 Settings 快捷键 / 默认关闭 / 加密持久化、上下文开关 UI 拒绝、SQLite 二次确认创建与已有文件直开、键盘与鼠标内联编辑 / NULL / 冲突重开草稿 / 只读保护。
+- `tests/postgres_live.rs`（6 个，需显式启用）：真实 PostgreSQL 连接、TLS 证书校验（信任与拒绝）、类型读取、主键识别、多语句 / 错误 DETAIL、10,000 行截断后连接仍可用、表浏览分页过滤、内联 `update_cell`（转义 / 类型转换 / 约束与外键错误 / 主键修改 / 过期主键 / 视图与 NUL 拒绝 / 恢复数据）、`pg_dump` 自定义归档 / SQL dump / 保留策略 / 失败清理，以及 App 级别的数据浏览与备份任务。
 
-实时 PostgreSQL 测试（不会在普通 `cargo test` 中运行）：
+实时 PostgreSQL 测试（不会在普通 `cargo test` 中运行）使用 `tests/fixtures/seed_postgres.sql` 初始化 `pgrs_demo` 数据库：
 
 ```bash
+psql -h 127.0.0.1 -p 55432 -U postgres -d pgrs_demo -v ON_ERROR_STOP=1 \
+  -f tests/fixtures/seed_postgres.sql
+
 PGRS_TEST_PG=1 \
+PGRS_TEST_PG_PORT=55432 \
 PGRS_PG_DUMP=/path/to/pg_dump \
 cargo test --test postgres_live -- --test-threads=1
 ```
 
 TLS 测试需要让测试 PostgreSQL 使用由测试 CA 签发的证书，并通过 `SSL_CERT_FILE=/path/to/ca.crt PGRS_TEST_PG_TLS=1 PGRS_TEST_PG_TLS_HOST=localhost` 运行；`PGRS_TEST_PG_NO_CA=1` 用于验证自签名证书会被拒绝。
+
+### CI / CD
+
+- `.github/workflows/ci.yml`：push / PR 触发，包含 `cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`；在 Ubuntu x86_64、Ubuntu ARM64、macOS 上运行 `cargo test --locked --all-targets -- --test-threads=1` 并构建 release；另有 Live PostgreSQL job 启动 `postgres:16` 服务、载入 `tests/fixtures/seed_postgres.sql` 后运行实时集成测试。失败时上传测试日志 artifact。
+- `.github/workflows/release.yml`：推送 `v*` 标签触发；先校验标签与 `Cargo.toml` 版本一致并跑完整测试，再构建 Linux x86_64 / aarch64 与 macOS arm64 / x86_64 归档（含二进制、README、LICENSE 与独立 `.sha256` 校验和），验证校验和后由 `softprops/action-gh-release` 发布 GitHub Release 并生成发布说明。
 
 ### 代码结构
 
@@ -303,13 +348,17 @@ src/
   ai.rs         工具探测、提示词、SQL 提取、ANSI 清理、子进程流式执行与取消
   sql.rs        词法分割 / 高亮 / 标识符与字面量引用
   editor.rs     单行 Input 与多行 TextEditor（Unicode 宽度、撤销栈、选区、鼠标）
-  forms.rs      表单模型与校验、命令 / 命令面板状态、确认 / 消息 / 上下文菜单模型
+  forms.rs      表单模型与校验（连接 / Settings / 备份 / 片段）、命令 / 命令面板、确认 / 消息 / 上下文菜单
   text.rs       显示宽度、截断、按词换行、计数与大小格式化
-  ui/           ratatui 渲染：根布局 / 头部 / 侧栏 / 状态栏、grid、query、data、backups、ai、overlays
+  ui/           ratatui 渲染：根布局 / 头部 / 侧栏 / 状态栏、grid、query、data（含编辑栏）、backups、ai、overlays（含 Settings）
+.github/workflows/
+  ci.yml        格式 / clippy / 多平台测试 / 实时 PostgreSQL 集成测试
+  release.yml   v* 标签校验、多平台归档与校验和、GitHub Release 发布
 tests/
-  ui.rs              无头 App + UI 集成测试
-  postgres_live.rs   可选的真实 PostgreSQL 集成测试
-scripts/seed_demo.py 演示数据库生成脚本
+  ui.rs                    无头 App + UI 集成测试
+  postgres_live.rs         可选的真实 PostgreSQL 集成测试
+  fixtures/seed_postgres.sql  实时测试与 CI 共用的确定性 PostgreSQL 种子数据
+scripts/seed_demo.py       演示 SQLite 数据库生成脚本
 ```
 
 设计取舍：SQL 执行使用 PostgreSQL simple query text protocol（逐条发送、流式读取、行数封顶），因此所有 PostgreSQL 类型都能直接显示，但**不支持** `COPY ... FROM STDIN` / `COPY ... TO STDOUT`、服务端游标或参数绑定 UI；同时只能有一个活动数据库会话；切换连接会关闭旧会话并清空该会话的结果与数据标签页。SQLite 与 PostgreSQL 的并发查询都会通过令牌使过期结果被丢弃，不会出现 A 查询结果覆盖 B 查询结果的问题。
@@ -323,9 +372,9 @@ scripts/seed_demo.py 演示数据库生成脚本
 - **SQLite 备份不处理虚拟表（FTS 等）的特殊 shadow table 语义**；SQL dump 对虚拟表的恢复依赖目标 SQLite 是否启用了相同模块。普通表 / 索引 / 视图 / 触发器 / 生成列 / 序列均已覆盖并有测试。
 - **主密码不可修改 / 不可找回**；没有自动锁定计时器（可随时手动锁定）。pgrs 不防御同一用户权限下的内存读取或键盘记录器。
 - **OSC 52 剪贴板**依赖终端支持。iTerm2、kitty、WezTerm、Alacritty、Windows Terminal 等通常支持；tmux 需要 `set -g set-clipboard on` 且终端允许剪贴板写入，否则请按住 `Shift` 用终端原生选择，或使用 `--no-mouse` 模式。
-- **AI 输出质量与可用性**取决于本机 CLI 的版本与登录状态。如果 CLI 参数发生变化，以 CLI 的报错信息会显示在 AI 回复区域；`opencode`、Claude Code 已实际验证调用方式，`codex` 适配按其公开 CLI 参数编写但未经本机安装验证。
-- **表数据浏览器只读**，不提供内联单元格编辑 / 新增行表单；所有写操作通过 SQL 编辑器完成（支持 `INSERT/UPDATE/DELETE`、DDL 以及显式事务）。
-- 终端最小 56 × 15；更小尺寸会显示友好提示。CJK / emoji 宽度依赖 Unicode 宽度表，极端组合字符可能略有偏差。
+- **AI 输出质量与可用性 / 调用**取决于本机 CLI 的版本与登录状态。如果 CLI 参数发生变化，CLI 的报错信息会显示在 AI 回复区域；`opencode`、Claude Code 已实际验证调用方式，`codex` 适配按其公开 CLI 参数编写但未经本机安装验证。AI 默认关闭，需在 Settings 中显式启用；终端若不透传 `Cmd+,`（Super），请用 `Ctrl+,` 或 `F9`。
+- **表数据内联编辑仅支持已有表的单元格更新**：不提供新增行 / 删除行 / 批量粘贴表单；视图、无主键表、BLOB 单元格与超过 100,000 字节的值请使用 SQL 编辑器。每次保存是一条独立 `UPDATE`（无显式事务包裹），会正常触发表上的触发器 / 约束，并可能被外键、唯一约束或权限拒绝。
+- 终端最小 56 × 15；更小尺寸会显示友好提示。CJK / emoji 宽度依赖 Unicode 宽度表，极端组合字符可能略有偏差。当前仅支持 Linux / macOS 终端（不支持 Windows 控制台）。
 - PostgreSQL 中每个 `SELECT` 结果最多保留 10,000 行 / 64 MiB 文本；被截断的查询在服务端仍可能继续执行完毕，但其余结果会被客户端丢弃，连接保持可用（已测试）。
 
 ---

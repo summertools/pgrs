@@ -1,0 +1,158 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  lint:
+    name: Format & Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        shell: bash
+        run: |
+          set +e
+          cargo test --locked --all-targets -- --test-threads=1 2>&1 | tee test.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            grep -E '^test .*FAILED|panicked at|assertion .*failed|error: test failed' test.log \
+              | head -20 \
+              | while IFS= read -r line; do echo "::error title=Test failure::$line"; done
+          fi
+          exit "$status"
+
+      - name: Upload failing test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-log-${{ matrix.os }}
+          path: test.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Build release binary
+        run: cargo build --locked --release
+
+  postgres:
+    name: Live PostgreSQL
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: pgrs_demo
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres-secret
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d pgrs_demo"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install PostgreSQL client tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-client
+
+      - name: Seed test database
+        env:
+          PGPASSWORD: postgres-secret
+        run: |
+          set -euo pipefail
+          psql -h 127.0.0.1 -p 5432 -U postgres -d pgrs_demo \
+            -v ON_ERROR_STOP=1 -f tests/fixtures/seed_postgres.sql
+
+      - name: Run live PostgreSQL tests
+        shell: bash
+        env:
+          PGRS_TEST_PG: "1"
+          PGRS_TEST_PG_HOST: "127.0.0.1"
+          PGRS_TEST_PG_PORT: "5432"
+          PGRS_TEST_PG_DB: "pgrs_demo"
+          PGRS_TEST_PG_USER: "postgres"
+          PGRS_TEST_PG_PASSWORD: "postgres-secret"
+        run: |
+          set +e
+          export PGRS_PG_DUMP="$(command -v pg_dump)"
+          cargo test --locked --test postgres_live -- --test-threads=1 2>&1 | tee postgres.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            grep -E '^test .*FAILED|panicked at|assertion .*failed|error: test failed' postgres.log \
+              | head -20 \
+              | while IFS= read -r line; do echo "::error title=PostgreSQL test failure::$line"; done
+          fi
+          exit "$status"
+
+      - name: Upload failing test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: postgres-test-log
+          path: postgres.log
+          if-no-files-found: ignore
+          retention-days: 7

@@ -8,9 +8,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 
 use super::{
-    C_ACCENT, C_AMBER, C_BG, C_DARK, C_FAINT, C_GREEN, C_MUTED, C_PANEL, C_RED,
-    C_SELECT_BRIGHT, C_SURFACE_HI, C_TEXT, Painter, bold, empty_state, fill_spaces, panel_block,
-    pill, put_raw, spinner,
+    C_ACCENT, C_AMBER, C_BG, C_DARK, C_FAINT, C_GREEN, C_MUTED, C_PANEL, C_RED, C_SELECT_BRIGHT,
+    C_SURFACE_HI, C_TEXT, Painter, bold, empty_state, fill_spaces, panel_block, pill, put_raw,
+    spinner,
 };
 use crate::app::{App, Focus, Hit, HitZone};
 use crate::backup::{format_local_ts, relative_time};
@@ -60,7 +60,10 @@ pub fn draw_backups(
 fn draw_empty(frame: &mut Frame, app: &App, area: Rect, hits: &mut Vec<HitZone>) {
     let block = panel_block(
         Line::from(vec![
-            Span::styled(" Backup Jobs ", Style::default().fg(C_TEXT).add_modifier(bold())),
+            Span::styled(
+                " Backup Jobs ",
+                Style::default().fg(C_TEXT).add_modifier(bold()),
+            ),
             Span::styled("· none yet ", Style::default().fg(C_FAINT)),
         ]),
         Some(Line::from(Span::styled(
@@ -150,7 +153,10 @@ fn draw_toolbar(frame: &mut Frame, app: &App, area: Rect, hits: &mut Vec<HitZone
                 Style::default().fg(C_DARK).add_modifier(bold()),
                 C_ACCENT,
             ) {
-                hits.push(HitZone { rect: r, hit: Hit::JobNew });
+                hits.push(HitZone {
+                    rect: r,
+                    hit: Hit::JobNew,
+                });
                 x = r.right() + 1;
             }
             let normal = Style::default().fg(C_TEXT);
@@ -166,7 +172,10 @@ fn draw_toolbar(frame: &mut Frame, app: &App, area: Rect, hits: &mut Vec<HitZone
                 C_SURFACE_HI,
             ) {
                 if run_enabled {
-                    hits.push(HitZone { rect: r, hit: Hit::JobRun });
+                    hits.push(HitZone {
+                        rect: r,
+                        hit: Hit::JobRun,
+                    });
                 }
                 x = r.right() + 1;
             }
@@ -181,11 +190,18 @@ fn draw_toolbar(frame: &mut Frame, app: &App, area: Rect, hits: &mut Vec<HitZone
                 C_SURFACE_HI,
             ) {
                 if edit_enabled {
-                    hits.push(HitZone { rect: r, hit: Hit::JobEdit });
+                    hits.push(HitZone {
+                        rect: r,
+                        hit: Hit::JobEdit,
+                    });
                 }
                 x = r.right() + 1;
             }
-            let toggle_label = if sel_enabled { "⏸ Pause" } else { "▶ Resume" };
+            let toggle_label = if sel_enabled {
+                "⏸ Pause"
+            } else {
+                "▶ Resume"
+            };
             let toggle_enabled = has_sel && !sel_running;
             if let Some(r) = pill(
                 buf,
@@ -197,7 +213,10 @@ fn draw_toolbar(frame: &mut Frame, app: &App, area: Rect, hits: &mut Vec<HitZone
                 C_SURFACE_HI,
             ) {
                 if toggle_enabled {
-                    hits.push(HitZone { rect: r, hit: Hit::JobToggle });
+                    hits.push(HitZone {
+                        rect: r,
+                        hit: Hit::JobToggle,
+                    });
                 }
                 x = r.right() + 1;
             }
@@ -208,12 +227,18 @@ fn draw_toolbar(frame: &mut Frame, app: &App, area: Rect, hits: &mut Vec<HitZone
                 y,
                 end,
                 "✕ Delete",
-                if delete_enabled { Style::default().fg(C_RED) } else { dim },
-                C_SURFACE_HI,
-            ) {
                 if delete_enabled {
-                    hits.push(HitZone { rect: r, hit: Hit::JobDelete });
-                }
+                    Style::default().fg(C_RED)
+                } else {
+                    dim
+                },
+                C_SURFACE_HI,
+            ) && delete_enabled
+            {
+                hits.push(HitZone {
+                    rect: r,
+                    hit: Hit::JobDelete,
+                });
             }
         }),
         area,
@@ -227,7 +252,10 @@ fn draw_jobs(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<HitZon
     let focused = app.focus == Focus::Backups;
     let running_count = app.running_jobs.len();
     let mut titles: Vec<Span<'static>> = vec![
-        Span::styled(" Backup Jobs ", Style::default().fg(C_TEXT).add_modifier(bold())),
+        Span::styled(
+            " Backup Jobs ",
+            Style::default().fg(C_TEXT).add_modifier(bold()),
+        ),
         Span::styled(
             format!("· {} ", app.data.backup_jobs.len()),
             Style::default().fg(C_FAINT),
@@ -295,7 +323,14 @@ fn draw_jobs(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<HitZon
                 } else {
                     ("●".to_string(), C_GREEN)
                 };
-                put_raw(buf, rect.x, y, 1, &dot, Style::default().fg(dot_color).bg(bg));
+                put_raw(
+                    buf,
+                    rect.x,
+                    y,
+                    1,
+                    &dot,
+                    Style::default().fg(dot_color).bg(bg),
+                );
 
                 // Right-hand status text first so the name can be fitted.
                 let now = app.now;
@@ -330,14 +365,7 @@ fn draw_jobs(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<HitZon
                 } else {
                     Style::default().fg(C_TEXT).bg(bg)
                 };
-                crate::ui::put(
-                    buf,
-                    name_x,
-                    y,
-                    name_w,
-                    &job.name,
-                    name_style,
-                );
+                crate::ui::put(buf, name_x, y, name_w, &job.name, name_style);
                 put_raw(
                     buf,
                     rect.right().saturating_sub(rw + 1),
@@ -370,10 +398,7 @@ fn kv_lines(
     for (i, part) in wrapped.into_iter().enumerate() {
         if i == 0 {
             lines.push(Line::from(vec![
-                Span::styled(
-                    format!("{label:<LABEL_W$} "),
-                    label_style,
-                ),
+                Span::styled(format!("{label:<LABEL_W$} "), label_style),
                 Span::styled(part, value_style),
             ]));
         } else {
@@ -393,7 +418,10 @@ fn draw_details(frame: &mut Frame, app: &App, area: Rect) {
     let spin = spinner(app).to_string();
     let block = panel_block(
         Line::from(vec![
-            Span::styled(" Job Details ", Style::default().fg(C_TEXT).add_modifier(bold())),
+            Span::styled(
+                " Job Details ",
+                Style::default().fg(C_TEXT).add_modifier(bold()),
+            ),
             Span::styled(
                 format!("· {} ", fit(&job.name, 16)),
                 Style::default().fg(C_FAINT),
@@ -417,7 +445,10 @@ fn draw_details(frame: &mut Frame, app: &App, area: Rect) {
 
     // Status
     let (status_txt, status_style) = if running {
-        (format!("{spin} Running…"), Style::default().fg(C_AMBER).add_modifier(bold()))
+        (
+            format!("{spin} Running…"),
+            Style::default().fg(C_AMBER).add_modifier(bold()),
+        )
     } else if !job.enabled {
         ("Paused".to_string(), Style::default().fg(C_FAINT))
     } else if job.last_status == Some(RunStatus::Failed) {
@@ -426,7 +457,10 @@ fn draw_details(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(C_RED).add_modifier(bold()),
         )
     } else if job.last_status == Some(RunStatus::Success) {
-        ("Enabled · healthy".to_string(), Style::default().fg(C_GREEN))
+        (
+            "Enabled · healthy".to_string(),
+            Style::default().fg(C_GREEN),
+        )
     } else {
         ("Enabled · ready".to_string(), Style::default().fg(C_ACCENT))
     };
@@ -606,8 +640,5 @@ fn draw_details(frame: &mut Frame, app: &App, area: Rect) {
         }),
         inner,
     );
-    frame.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: false }),
-        inner,
-    );
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }

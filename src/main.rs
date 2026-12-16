@@ -115,19 +115,17 @@ fn tick_needs_redraw(app: &App, had_toast: bool, previous_minute: i64) -> bool {
     {
         return true;
     }
-    if let Some(Overlay::ConnectionForm(form)) = &app.overlay {
-        if form.testing.is_some() {
-            return true;
-        }
+    if let Some(Overlay::ConnectionForm(form)) = &app.overlay
+        && form.testing.is_some()
+    {
+        return true;
     }
     // A toast just expired; draw once to clear it from the status bar.
     if had_toast && app.toast.is_none() {
         return true;
     }
     // Relative "next run" labels change on minute boundaries.
-    if app.nav == NavTab::Backups
-        && app.is_unlocked()
-        && app.now.div_euclid(60) != previous_minute
+    if app.nav == NavTab::Backups && app.is_unlocked() && app.now.div_euclid(60) != previous_minute
     {
         return true;
     }
@@ -136,13 +134,13 @@ fn tick_needs_redraw(app: &App, had_toast: bool, previous_minute: i64) -> bool {
 
 async fn run(vault_path: PathBuf, no_mouse: bool) -> Result<()> {
     // Best-effort check for an unreadable/odd vault before touching the terminal.
-    if let Ok(meta) = std::fs::metadata(&vault_path) {
-        if !meta.is_file() {
-            anyhow::bail!(
-                "Vault path exists but is not a regular file: {}",
-                vault_path.display()
-            );
-        }
+    if let Ok(meta) = std::fs::metadata(&vault_path)
+        && !meta.is_file()
+    {
+        anyhow::bail!(
+            "Vault path exists but is not a regular file: {}",
+            vault_path.display()
+        );
     }
 
     enable_raw_mode().context("Could not enable raw mode")?;
@@ -171,19 +169,14 @@ async fn run(vault_path: PathBuf, no_mouse: bool) -> Result<()> {
     let reader = std::thread::Builder::new()
         .name("pgrs-input".into())
         .spawn(move || {
-            loop {
-                match event::read() {
-                    Ok(ev) => {
-                        if let Event::Key(k) = &ev {
-                            if k.kind == KeyEventKind::Release {
-                                continue;
-                            }
-                        }
-                        if tx_input.send(AppEvent::Term(ev)).is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
+            while let Ok(ev) = event::read() {
+                if let Event::Key(k) = &ev
+                    && k.kind == KeyEventKind::Release
+                {
+                    continue;
+                }
+                if tx_input.send(AppEvent::Term(ev)).is_err() {
+                    break;
                 }
             }
         })
@@ -198,11 +191,11 @@ async fn run(vault_path: PathBuf, no_mouse: bool) -> Result<()> {
         if redraw {
             terminal.draw(|frame| ui::draw(frame, &mut app))?;
             redraw = false;
-            if let Some(text) = app.pending_clipboard.take() {
-                if let Err(e) = write_osc52(&text) {
-                    app.toast_error(format!("Clipboard write failed: {e}"));
-                    redraw = true;
-                }
+            if let Some(text) = app.pending_clipboard.take()
+                && let Err(e) = write_osc52(&text)
+            {
+                app.toast_error(format!("Clipboard write failed: {e}"));
+                redraw = true;
             }
             if app.quit {
                 break;
@@ -241,4 +234,3 @@ fn _default_vault_name() -> &'static str {
     let _ = vault::VAULT_FORMAT;
     "vault.pgv"
 }
-

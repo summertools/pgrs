@@ -14,9 +14,13 @@ use super::{
     C_SURFACE_HI, C_TEXT, Painter, bold, draw_input, fill_spaces, italic, pill, put, put_centered,
     put_raw, put_right, spinner,
 };
+use crate::ai;
 use crate::app::{App, Hit, HitZone, LayoutInfo, LockedUi, Overlay};
 use crate::db::CellKind;
-use crate::forms::{BackupField, ConnField, ContextItem, ScheduleKind};
+use crate::forms::{
+    BackupField, ConnField, ContextItem, PAGE_SIZE_OPTIONS, SETTINGS_FIELDS, ScheduleKind,
+    SettingsField,
+};
 use crate::text::{display_width, fit, wrap_text};
 use crate::vault::{BackupFormat, DbKind, SslMode};
 
@@ -124,14 +128,23 @@ pub fn draw_locked(
         area,
     );
 
-    let card_w = if area.width >= 84 { 66 } else { area.width.saturating_sub(4).min(62) }.max(44);
+    let card_w = if area.width >= 84 {
+        66
+    } else {
+        area.width.saturating_sub(4).min(62)
+    }
+    .max(44);
     let desired_h = if setup { 15 } else { 12 };
     let card_h = desired_h.min(area.height.saturating_sub(2)).max(8);
     let rect = centered_rect(area, card_w, card_h);
     layout.modal = Some(rect);
 
     let title_left = Line::from(vec![Span::styled(
-        if setup { " ◆ Create vault " } else { " ◆ Unlock vault " },
+        if setup {
+            " ◆ Create vault "
+        } else {
+            " ◆ Unlock vault "
+        },
         Style::default().fg(C_ACCENT).add_modifier(bold()),
     )]);
     let title_right = Some(Line::from(Span::styled(
@@ -432,6 +445,7 @@ pub fn draw_overlay(
         Conn,
         Snippet,
         Backup,
+        Settings,
         Confirm,
         Message,
         Palette,
@@ -444,6 +458,7 @@ pub fn draw_overlay(
         Some(Overlay::ConnectionForm(_)) => Kind::Conn,
         Some(Overlay::SnippetForm(_)) => Kind::Snippet,
         Some(Overlay::BackupForm(_)) => Kind::Backup,
+        Some(Overlay::Settings(_)) => Kind::Settings,
         Some(Overlay::Confirm(_)) => Kind::Confirm,
         Some(Overlay::Message(_)) => Kind::Message,
         Some(Overlay::Palette(_)) => Kind::Palette,
@@ -457,6 +472,7 @@ pub fn draw_overlay(
         Kind::Conn => draw_connection_form(frame, app, area, hits, layout),
         Kind::Snippet => draw_snippet_form(frame, app, area, hits, layout),
         Kind::Backup => draw_backup_form(frame, app, area, hits, layout),
+        Kind::Settings => draw_settings_form(frame, app, area, hits, layout),
         Kind::Confirm => draw_confirm(frame, app, area, hits, layout),
         Kind::Message => draw_message(frame, app, area, hits, layout),
         Kind::Palette => draw_palette(frame, app, area, hits, layout),
@@ -488,7 +504,9 @@ fn draw_confirm(
     let confirm_selected = d.confirm_selected;
     let w = 62u16.min(area.width.saturating_sub(4)).max(40);
     let msg_lines = wrap_text(&message, w.saturating_sub(6) as usize);
-    let h = (msg_lines.len() as u16 + 8).min(area.height.saturating_sub(2)).max(8);
+    let h = (msg_lines.len() as u16 + 8)
+        .min(area.height.saturating_sub(2))
+        .max(8);
     let rect = centered_rect(area, w, h);
     layout.modal = Some(rect);
     let border = if danger { C_RED } else { C_BORDER_FOCUS };
@@ -514,17 +532,14 @@ fn draw_confirm(
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let lines: Vec<Line<'static>> = msg_lines
-        .iter()
-        .map(|l| Line::from(l.clone()))
-        .collect();
+    let lines: Vec<Line<'static>> = msg_lines.iter().map(|l| Line::from(l.clone())).collect();
     frame.render_widget(
         Painter(|buf: &mut Buffer, inner: Rect| {
             let text_rect = Rect::new(
                 inner.x + 2,
                 inner.y + 1,
                 inner.width.saturating_sub(4),
-                (inner.height.saturating_sub(4)).max(0),
+                inner.height.saturating_sub(4),
             );
             if text_rect.height > 0 {
                 render_paragraph(
@@ -541,7 +556,11 @@ fn draw_confirm(
             } else {
                 Style::default().fg(C_MUTED)
             };
-            let cancel_bg = if !confirm_selected { C_SELECT } else { C_SURFACE_HI };
+            let cancel_bg = if !confirm_selected {
+                C_SELECT
+            } else {
+                C_SURFACE_HI
+            };
             let confirm_style = if confirm_selected {
                 Style::default().fg(C_DARK).add_modifier(bold())
             } else {
@@ -558,8 +577,19 @@ fn draw_confirm(
             let xw = 8u16; // " Cancel " pill width = 8
             let total = xw + 2 + cw;
             let bx = inner.x + inner.width.saturating_sub(total) / 2;
-            if let Some(r) = pill(buf, bx, btn_y, inner.right(), "Cancel", cancel_style, cancel_bg) {
-                hits.push(HitZone { rect: r, hit: Hit::ConfirmNo });
+            if let Some(r) = pill(
+                buf,
+                bx,
+                btn_y,
+                inner.right(),
+                "Cancel",
+                cancel_style,
+                cancel_bg,
+            ) {
+                hits.push(HitZone {
+                    rect: r,
+                    hit: Hit::ConfirmNo,
+                });
                 if let Some(r2) = pill(
                     buf,
                     bx + xw + 2,
@@ -569,7 +599,10 @@ fn draw_confirm(
                     confirm_style,
                     confirm_bg,
                 ) {
-                    hits.push(HitZone { rect: r2, hit: Hit::ConfirmYes });
+                    hits.push(HitZone {
+                        rect: r2,
+                        hit: Hit::ConfirmYes,
+                    });
                 }
             }
         }),
@@ -592,8 +625,12 @@ fn draw_message(
     let is_error = d.is_error;
     let w = 68u16.min(area.width.saturating_sub(4)).max(44);
     let msg_lines = wrap_text(&message, w.saturating_sub(6) as usize);
-    let shown_lines = msg_lines.len().min(area.height.saturating_sub(10).max(3) as usize);
-    let h = (shown_lines as u16 + 7).min(area.height.saturating_sub(2)).max(8);
+    let shown_lines = msg_lines
+        .len()
+        .min(area.height.saturating_sub(10).max(3) as usize);
+    let h = (shown_lines as u16 + 7)
+        .min(area.height.saturating_sub(2))
+        .max(8);
     let rect = centered_rect(area, w, h);
     layout.modal = Some(rect);
     let border = if is_error { C_RED } else { C_BORDER_FOCUS };
@@ -660,7 +697,10 @@ fn draw_message(
                 Style::default().fg(C_DARK).add_modifier(bold()),
                 C_ACCENT,
             ) {
-                hits.push(HitZone { rect: r, hit: Hit::MessageOk });
+                hits.push(HitZone {
+                    rect: r,
+                    hit: Hit::MessageOk,
+                });
             }
         }),
         inner,
@@ -678,7 +718,7 @@ fn draw_palette(
     hits: &mut Vec<HitZone>,
     layout: &mut LayoutInfo,
 ) {
-    let w = area.width.saturating_sub(4).min(68).max(44);
+    let w = area.width.saturating_sub(4).clamp(44, 68);
     let h = area.height.saturating_sub(4).clamp(11, 19);
     let rect = centered_rect(area, w, h);
     layout.modal = Some(rect);
@@ -718,7 +758,10 @@ fn draw_palette(
                 y,
                 1,
                 "›",
-                Style::default().fg(C_ACCENT).bg(C_SURFACE).add_modifier(bold()),
+                Style::default()
+                    .fg(C_ACCENT)
+                    .bg(C_SURFACE)
+                    .add_modifier(bold()),
             );
             let input_rect = Rect::new(x + 2, y, w.saturating_sub(2), 1);
             draw_input(
@@ -786,13 +829,17 @@ fn draw_palette(
                         ry,
                         13,
                         &fit(&cat, 12),
-                        Style::default().fg(if selected { C_CYAN } else { C_FAINT }).bg(bg),
+                        Style::default()
+                            .fg(if selected { C_CYAN } else { C_FAINT })
+                            .bg(bg),
                     );
                     let hint = fit(&item.hint, 24);
                     let hint_w = display_width(&hint) as u16;
                     let show_hint = hint_w > 0 && w > 28 + hint_w;
                     let label_x = inner.x + 13;
-                    let label_w = inner.width.saturating_sub(14 + if show_hint { hint_w + 1 } else { 0 });
+                    let label_w = inner
+                        .width
+                        .saturating_sub(14 + if show_hint { hint_w + 1 } else { 0 });
                     put(
                         buf,
                         label_x,
@@ -811,7 +858,9 @@ fn draw_palette(
                             ry,
                             inner.width.saturating_sub(1),
                             &hint,
-                            Style::default().fg(if selected { C_MUTED } else { C_FAINT }).bg(bg),
+                            Style::default()
+                                .fg(if selected { C_MUTED } else { C_FAINT })
+                                .bg(bg),
                         );
                     }
                     hits.push(HitZone {
@@ -860,89 +909,236 @@ fn help_lines() -> Vec<Line<'static>> {
     };
     vec![
         section("GLOBAL"),
-        item("Ctrl+P", "Command palette: every action, table, snippet and connection"),
+        item(
+            "Ctrl+P",
+            "Command palette: every action, table, snippet and connection",
+        ),
+        item(
+            "Cmd+, / Ctrl+, / F9",
+            "Settings: AI assistant (off by default), context, tool paths, data page size",
+        ),
         item("F1", "This help"),
-        item("F2", "Toggle AI assistant drawer"),
-        item("F3", "Insert the SQL block from the last AI response into the editor"),
+        item(
+            "F2",
+            "Toggle AI assistant (when disabled, opens Settings instead)",
+        ),
+        item(
+            "F3",
+            "Insert the SQL block from the last AI response into the editor",
+        ),
         item("F4", "Focus the sidebar (Esc returns)"),
-        item("Alt+1/2/3", "Switch workspace: Query / Data / Backups (Ctrl+1/2/3 is also accepted)"),
+        item(
+            "Alt+1/2/3",
+            "Switch workspace: Query / Data / Backups (Ctrl+1/2/3 is also accepted)",
+        ),
         item("Ctrl+S", "Save the editor's SQL as a snippet"),
-        item("Ctrl+L", "Clear the SQL editor (in Editor focus; undo with Ctrl+Z)"),
+        item(
+            "Ctrl+L",
+            "Clear the SQL editor (in Editor focus; undo with Ctrl+Z)",
+        ),
         item("F6", "Refresh schema (and reload the active table page)"),
-        item("Ctrl+Q / Ctrl+C", "Quit (asks first if a query, AI call or backup is running)"),
+        item(
+            "Ctrl+Q / Ctrl+C",
+            "Quit (asks first if a query, AI call or backup is running)",
+        ),
         Line::from(""),
         section("SQL EDITOR"),
-        item("F5 / Ctrl+Enter", "Run all SQL in the editor (F5 is the most portable)"),
+        item(
+            "F5 / Ctrl+Enter",
+            "Run all SQL in the editor (F5 is the most portable)",
+        ),
         item("Ctrl+L", "Clear the whole editor in one undoable step"),
-        item("Enter", "New line with auto-indent; Tab inserts 2 spaces; Shift+Tab outdents"),
-        item("Ctrl+Z / Ctrl+Y", "Undo / redo (Ctrl+Z also restores replaced snippets or AI SQL)"),
-        item("Ctrl+A / Ctrl+E", "Start / end of line (Home toggles indent)"),
+        item(
+            "Enter",
+            "New line with auto-indent; Tab inserts 2 spaces; Shift+Tab outdents",
+        ),
+        item(
+            "Ctrl+Z / Ctrl+Y",
+            "Undo / redo (Ctrl+Z also restores replaced snippets or AI SQL)",
+        ),
+        item(
+            "Ctrl+A / Ctrl+E",
+            "Start / end of line (Home toggles indent)",
+        ),
         item("Ctrl+U / Ctrl+K", "Delete to line start / line end"),
-        item("Ctrl+W", "Delete previous word; Ctrl+Left/Right move by word"),
-        item("Mouse drag", "Select text; Ctrl+C copies selection via OSC 52"),
+        item(
+            "Ctrl+W",
+            "Delete previous word; Ctrl+Left/Right move by word",
+        ),
+        item(
+            "Mouse drag",
+            "Select text; Ctrl+C copies selection via OSC 52",
+        ),
         item("Esc", "Move focus to the results grid"),
         Line::from(""),
         section("RESULTS GRID"),
-        item("Arrows / PgUp PgDn", "Move between cells and rows; Home/End jump to first/last column"),
+        item(
+            "Arrows / PgUp PgDn",
+            "Move between cells and rows; Home/End jump to first/last column",
+        ),
         item("Ctrl+Home / Ctrl+End", "Jump to first / last cell"),
         item("Enter", "Open row detail (full values, selectable fields)"),
-        item("y / Y", "Copy selected cell / selected row (TSV) via OSC 52"),
-        item("[ / ]", "Switch between result sets in a multi-statement script"),
-        item("type any text", "Jump straight back to editing SQL without pressing Esc"),
-        item("Mouse", "Click a cell to select; double-click for row detail; wheel scrolls rows"),
+        item(
+            "y / Y",
+            "Copy selected cell / selected row (TSV) via OSC 52",
+        ),
+        item(
+            "[ / ]",
+            "Switch between result sets in a multi-statement script",
+        ),
+        item(
+            "type any text",
+            "Jump straight back to editing SQL without pressing Esc",
+        ),
+        item(
+            "Mouse",
+            "Click a cell to select; double-click for row detail; wheel scrolls rows",
+        ),
         Line::from(""),
         section("DATA BROWSER"),
-        item("F4 then Enter", "Objects tab: browse the selected table or view"),
-        item("Arrows / hjkl", "Move cell cursor; PgUp/PgDn jump a viewport; g/G first/last row"),
-        item("Enter / o", "Open row detail; y copies cell; Y copies row as TSV"),
-        item("f or /", "Edit the WHERE filter; Enter or Tab applies, Esc cancels"),
+        item(
+            "F4 then Enter",
+            "Objects tab: browse the selected table or view",
+        ),
+        item(
+            "Arrows / hjkl",
+            "Move cell cursor; PgUp/PgDn jump a viewport; g/G first/last row",
+        ),
+        item(
+            "Enter / e / dbl-click",
+            "Edit the selected cell inline (tables with a primary key only)",
+        ),
+        item(
+            "In edit bar",
+            "Enter saves · Esc cancels · F8 toggles NULL · Ctrl+U clears draft · click Save/Cancel/NULL",
+        ),
+        item(
+            "o",
+            "Open read-only row detail with all fields; y copies cell; Y copies row as TSV",
+        ),
+        item(
+            "f or /",
+            "Edit the WHERE filter; Enter or Tab applies, Esc cancels",
+        ),
         item("s", "Cycle sort on the selected column (asc → desc → none)"),
-        item("Click header", "Same sort cycle; click toolbar Prev/Next/Refresh/Filter/Clear"),
-        item("[ / ]", "Previous / next page (100 rows per page)"),
-        item("Ctrl+← / Ctrl+→", "Switch data tabs; Ctrl+W closes the active tab"),
+        item(
+            "Click header",
+            "Same sort cycle; click toolbar Prev/Next/Refresh/Filter/Clear",
+        ),
+        item(
+            "[ / ]",
+            "Previous / next page (respects the Data page size in Settings)",
+        ),
+        item(
+            "Ctrl+← / Ctrl+→",
+            "Switch data tabs; Ctrl+W closes the active tab",
+        ),
         item("r", "Reload current page; Esc returns to the SQL editor"),
+        note(
+            "Inline edits are UPDATE statements matched by every primary-key column from the loaded row. Views, tables without a primary key and BLOB cells are read-only. Edits are never written until Enter/Save; failures reopen the draft so you can fix it.",
+        ),
         Line::from(""),
         section("SIDEBAR"),
-        item("F4", "Focus connections; Tab switches between Connections and Objects/Saved"),
-        item("Connections", "↑↓ select · Enter connect · a new · e edit · d delete · x disconnect"),
-        item("Objects/Saved", "↑↓ select · ←/→ switch tabs · Enter browse or load SQL"),
-        item("Saved snippets", "Enter replaces editor SQL (Ctrl+Z undoes) · d deletes · Ctrl+S saves"),
-        item("Right-click", "Context menu for connections, snippets, tables, jobs and data tabs"),
+        item(
+            "F4",
+            "Focus connections; Tab switches between Connections and Objects/Saved",
+        ),
+        item(
+            "Connections",
+            "↑↓ select · Enter connect · a new · e edit · d delete · x disconnect",
+        ),
+        note(
+            "New SQLite connection: an existing file opens directly. If the file does not exist, Save asks a second time before creating a new empty database (existing files are never overwritten).",
+        ),
+        item(
+            "Objects/Saved",
+            "↑↓ select · ←/→ switch tabs · Enter browse or load SQL",
+        ),
+        item(
+            "Saved snippets",
+            "Enter replaces editor SQL (Ctrl+Z undoes) · d deletes · Ctrl+S saves",
+        ),
+        item(
+            "Right-click",
+            "Context menu for connections, snippets, tables, jobs and data tabs",
+        ),
         Line::from(""),
         section("BACKUPS"),
         item("n", "New backup job (needs at least one connection)"),
         item("e / Enter", "Edit selected job; ↑↓ select a job"),
         item("r", "Run selected job now (even when paused or manual)"),
         item("p / Space", "Pause or resume the selected job's schedule"),
-        item("d / Delete", "Delete selected job (existing archive files are never deleted)"),
-        note("Schedules run while pgrs is open and catch up once after a missed run. Archives are written atomically with 0600 permissions; retention only removes archives created by that job matching its exact prefix."),
-        note("SQLite snapshots use the online backup API plus integrity_check; SQL dumps replay in sqlite3. PostgreSQL backups use pg_dump (install client tools or set PGRS_PG_DUMP)."),
+        item(
+            "d / Delete",
+            "Delete selected job (existing archive files are never deleted)",
+        ),
+        note(
+            "Schedules run while pgrs is open and catch up once after a missed run. Archives are written atomically with 0600 permissions; retention only removes archives created by that job matching its exact prefix.",
+        ),
+        note(
+            "SQLite snapshots use the online backup API plus integrity_check; SQL dumps replay in sqlite3. PostgreSQL backups use pg_dump (install client tools or set PGRS_PG_DUMP).",
+        ),
         Line::from(""),
-        section("AI ASSISTANT"),
-        item("F2", "Open/close the drawer; tools are detected on PATH: opencode, claude, codex"),
-        item("Enter", "Send your Ask prompt; Explain / Optimize / Fix use the editor SQL"),
-        item("F3", "Insert SQL: replace editor SQL with the last fenced SQL block (undoable)"),
+        section("AI ASSISTANT (OFF BY DEFAULT)"),
+        item(
+            "Cmd+, / Ctrl+, / F9",
+            "Settings: enable AI, choose tool, binary override, context switches, limits, timeout",
+        ),
+        item(
+            "F2",
+            "Open/close the drawer once enabled; tools are detected on PATH: opencode, claude, codex",
+        ),
+        item(
+            "Enter",
+            "Send your Ask prompt; Explain / Optimize / Fix use the editor SQL",
+        ),
+        item(
+            "F3",
+            "Insert SQL: replace editor SQL with the last fenced SQL block (undoable)",
+        ),
         item("Stop", "Cancel the running local CLI process"),
-        item("↑↓ PgUp PgDn", "Scroll the response while the prompt is focused; wheel also scrolls output"),
-        note("Only the engine name, schema summary, current SQL, last error, and your question are sent to the local CLI — never passwords or row data. Each call runs in a temporary directory."),
+        item(
+            "↑↓ PgUp PgDn",
+            "Scroll the response while the prompt is focused; wheel also scrolls output",
+        ),
+        note(
+            "The assistant launches nothing until enabled in Settings. Schema, current SQL and last-error context can each be switched off; binary paths can be overridden per tool; requests time out after the configured 10–600 seconds.",
+        ),
+        note(
+            "Only enabled context sections are placed in the prompt (never passwords or row data). Each call runs in a temporary directory with DB credential env vars removed.",
+        ),
         Line::from(""),
         section("MOUSE & CLIPBOARD"),
-        item("Clicks", "Header workspace/vault/AI chips, sidebar rows, toolbar pills, cells, tabs"),
-        item("Double-click", "Result/data cell opens row detail; backup job opens edit form"),
+        item(
+            "Clicks",
+            "Header workspace/vault/AI chips, sidebar rows, toolbar pills, cells, tabs",
+        ),
+        item(
+            "Double-click",
+            "Result/data cell opens row detail; backup job opens edit form",
+        ),
         item("Wheel", "Scrolls lists, grids, dialogs and the AI response"),
         item("Drag editor", "Select text; click to place cursor"),
-        note("Copying uses OSC 52 (terminal clipboard). If your terminal or tmux blocks OSC 52, hold Shift while dragging to use native terminal selection."),
+        note(
+            "Copying uses OSC 52 (terminal clipboard). If your terminal or tmux blocks OSC 52, hold Shift while dragging to use native terminal selection.",
+        ),
         Line::from(""),
         section("SECURITY NOTES"),
-        note("Vault file ~/.config/pgrs/vault.pgv is encrypted with XChaCha20-Poly1305; the key comes from Argon2id (64 MiB, 3 passes). The file is 0600 and writes are atomic."),
-        note("Connection passwords are stored only inside the encrypted payload. They are masked in forms and never sent to AI tools. Lock the vault from the header chip, Ctrl+P, or quit."),
-        note("No database query is ever generated implicitly: edits happen only when you run SQL. The data browser is read-only."),
+        note(
+            "Vault file ~/.config/pgrs/vault.pgv is encrypted with XChaCha20-Poly1305; the key comes from Argon2id (64 MiB, 3 passes). The file is 0600 and writes are atomic.",
+        ),
+        note(
+            "Connection passwords are stored only inside the encrypted payload. They are masked in forms and never sent to AI tools. Lock the vault from the header chip, Ctrl+P, or quit.",
+        ),
+        note(
+            "No database query is ever generated implicitly: edits happen only when you run SQL. The data browser is read-only.",
+        ),
     ]
 }
 
 fn draw_help(frame: &mut Frame, app: &mut App, area: Rect, layout: &mut LayoutInfo) {
-    let w = area.width.saturating_sub(4).min(78).max(46);
-    let h = area.height.saturating_sub(2).min(23).max(10);
+    let w = area.width.saturating_sub(4).clamp(46, 78);
+    let h = area.height.saturating_sub(2).clamp(10, 23);
     let rect = centered_rect(area, w, h);
     layout.modal = Some(rect);
     let block = modal_block(
@@ -972,7 +1168,12 @@ fn draw_help(frame: &mut Frame, app: &mut App, area: Rect, layout: &mut LayoutIn
             let Some(Overlay::Help(h)) = app.overlay.as_mut() else {
                 return;
             };
-            let text_rect = Rect::new(inner.x + 1, inner.y, inner.width.saturating_sub(2), inner.height);
+            let text_rect = Rect::new(
+                inner.x + 1,
+                inner.y,
+                inner.width.saturating_sub(2),
+                inner.height,
+            );
             let width = text_rect.width.max(1) as usize;
             let wrapped: Vec<Line<'static>> = lines
                 .iter()
@@ -984,9 +1185,11 @@ fn draw_help(frame: &mut Frame, app: &mut App, area: Rect, layout: &mut LayoutIn
                     // Help item lines are [key column (20 cells), description].
                     // Wrap descriptions with a hanging indent and keep both
                     // colours instead of flattening the whole line.
-                    if line.spans.len() >= 2 && display_width(line.spans[0].content.as_ref()) == 20 {
+                    if line.spans.len() >= 2 && display_width(line.spans[0].content.as_ref()) == 20
+                    {
                         let key = line.spans[0].clone();
-                        let desc: String = line.spans[1..].iter().map(|s| s.content.as_ref()).collect();
+                        let desc: String =
+                            line.spans[1..].iter().map(|s| s.content.as_ref()).collect();
                         let desc_style = line.spans[1].style;
                         let desc_width = width.saturating_sub(21).max(8);
                         let parts = wrap_text(&desc, desc_width);
@@ -1059,8 +1262,8 @@ fn draw_record(
     hits: &mut Vec<HitZone>,
     layout: &mut LayoutInfo,
 ) {
-    let w = area.width.saturating_sub(4).min(74).max(42);
-    let h = area.height.saturating_sub(2).min(22).max(9);
+    let w = area.width.saturating_sub(4).clamp(42, 74);
+    let h = area.height.saturating_sub(2).clamp(9, 22);
     let rect = centered_rect(area, w, h);
     layout.modal = Some(rect);
     let Some(Overlay::Record(m)) = app.overlay.as_ref() else {
@@ -1069,7 +1272,10 @@ fn draw_record(
     let title = m.title.clone();
     let block = modal_block(
         Line::from(vec![
-            Span::styled(" Record ", Style::default().fg(C_ACCENT).add_modifier(bold())),
+            Span::styled(
+                " Record ",
+                Style::default().fg(C_ACCENT).add_modifier(bold()),
+            ),
             Span::styled(format!("· {title} "), Style::default().fg(C_MUTED)),
         ]),
         Some(Line::from(Span::styled(
@@ -1112,7 +1318,10 @@ fn draw_record(
                 };
                 let mut value_lines: Vec<Line<'static>> = Vec::new();
                 let text_style = match kind {
-                    CellKind::Null => Style::default().fg(C_FAINT).bg(C_SURFACE).add_modifier(italic()),
+                    CellKind::Null => Style::default()
+                        .fg(C_FAINT)
+                        .bg(C_SURFACE)
+                        .add_modifier(italic()),
                     CellKind::Number => Style::default().fg(C_CYAN).bg(C_SURFACE),
                     CellKind::Blob => Style::default().fg(C_PURPLE).bg(C_SURFACE),
                     CellKind::Text => Style::default().fg(C_TEXT).bg(C_SURFACE),
@@ -1120,14 +1329,11 @@ fn draw_record(
                 if is_null {
                     value_lines.push(Line::from(Span::styled("  NULL", text_style)));
                 } else {
-                    for (li, line) in clipped.split('\n').enumerate() {
+                    for line in clipped.split('\n') {
                         let wrapped = wrap_text(line, value_w.max(8));
-                        for (wi, part) in wrapped.into_iter().enumerate() {
-                            let prefix = if li == 0 && wi == 0 { "  " } else { "  " };
-                            value_lines.push(Line::from(Span::styled(
-                                format!("{prefix}{part}"),
-                                text_style,
-                            )));
+                        for part in wrapped {
+                            value_lines
+                                .push(Line::from(Span::styled(format!("  {part}"), text_style)));
                         }
                         if value_lines.len() > 400 {
                             value_lines.truncate(400);
@@ -1152,7 +1358,9 @@ fn draw_record(
                 ));
                 header_spans.push(Span::styled(
                     format!("  {}", record_kind_label(kind, is_null)),
-                    Style::default().fg(C_FAINT).bg(if selected { C_SELECT } else { C_SURFACE }),
+                    Style::default()
+                        .fg(C_FAINT)
+                        .bg(if selected { C_SELECT } else { C_SURFACE }),
                 ));
                 let height = 1 + value_lines.len() + 1; // header + values + gap
                 fields.push(RecordFieldRender {
@@ -1202,7 +1410,11 @@ fn draw_record(
                         hit: Hit::RecordField(f.col_idx),
                     });
                     let line = f.header.clone();
-                    Widget::render(Paragraph::new(line), Rect::new(inner.x, y, inner.width, 1), buf);
+                    Widget::render(
+                        Paragraph::new(line),
+                        Rect::new(inner.x, y, inner.width, 1),
+                        buf,
+                    );
                     let _ = sel;
                 }
                 line_no += 1;
@@ -1249,7 +1461,7 @@ fn draw_history(
     hits: &mut Vec<HitZone>,
     layout: &mut LayoutInfo,
 ) {
-    let w = area.width.saturating_sub(4).min(80).max(46);
+    let w = area.width.saturating_sub(4).clamp(46, 80);
     let h = area.height.saturating_sub(4).clamp(11, 20);
     let rect = centered_rect(area, w, h);
     layout.modal = Some(rect);
@@ -1259,8 +1471,14 @@ fn draw_history(
     };
     let block = modal_block(
         Line::from(vec![
-            Span::styled(" ↺ Query History ", Style::default().fg(C_ACCENT).add_modifier(bold())),
-            Span::styled(format!("· {count} saved · newest first "), Style::default().fg(C_FAINT)),
+            Span::styled(
+                " ↺ Query History ",
+                Style::default().fg(C_ACCENT).add_modifier(bold()),
+            ),
+            Span::styled(
+                format!("· {count} saved · newest first "),
+                Style::default().fg(C_FAINT),
+            ),
         ]),
         Some(Line::from(Span::styled(
             " Esc close · Enter load into editor ",
@@ -1418,9 +1636,7 @@ fn draw_context(
         .min(12);
     let w = ((label_w + hint_w + 7) as u16).clamp(22, area.width.saturating_sub(2).max(22));
     let h = (items.len() as u16 + 2).min(area.height.saturating_sub(1));
-    let x = anchor_x
-        .min(area.right().saturating_sub(w))
-        .max(area.x);
+    let x = anchor_x.min(area.right().saturating_sub(w)).max(area.x);
     let y = if anchor_y + h <= area.bottom() {
         anchor_y
     } else {
@@ -1503,8 +1719,386 @@ fn draw_context(
 }
 
 // ---------------------------------------------------------------------------
-// Connection form
+// Settings (AI assistant + data browser)
 // ---------------------------------------------------------------------------
+
+fn draw_settings_form(
+    frame: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    hits: &mut Vec<HitZone>,
+    layout: &mut LayoutInfo,
+) {
+    let overrides = match app.overlay.as_ref() {
+        Some(Overlay::Settings(f)) => f.effective_overrides(),
+        _ => return,
+    };
+    let tools = ai::detect_tools_with_overrides(&overrides);
+    let w = area.width.saturating_sub(4).clamp(54, 74);
+    let need_inner = SETTINGS_FIELDS.len() as u16 + 3;
+    let h = (need_inner + 2).min(area.height.saturating_sub(2)).max(12);
+    let rect = centered_rect(area, w, h);
+    layout.modal = Some(rect);
+    let block = modal_block(
+        Line::from(vec![
+            Span::styled(
+                " ⚙ Settings ",
+                Style::default().fg(C_ACCENT).add_modifier(bold()),
+            ),
+            Span::styled(
+                "· stored in the encrypted vault ",
+                Style::default().fg(C_FAINT),
+            ),
+        ]),
+        Some(Line::from(Span::styled(
+            " Esc cancel · Ctrl+S save ",
+            Style::default().fg(C_FAINT),
+        ))),
+        C_BORDER_FOCUS,
+        C_SURFACE,
+    );
+    let inner = block.inner(rect);
+    frame.render_widget(
+        Painter(move |buf: &mut Buffer, r: Rect| clear_modal(buf, r, C_SURFACE)),
+        rect,
+    );
+    frame.render_widget(block, rect);
+    if inner.width < 34 || inner.height < 6 {
+        return;
+    }
+    frame.render_widget(
+        Painter(|buf: &mut Buffer, inner: Rect| {
+            let Some(Overlay::Settings(f)) = app.overlay.as_mut() else {
+                return;
+            };
+            let x = inner.x + 2;
+            let cw = inner.width.saturating_sub(4);
+            let label_w: u16 = 22;
+            let cx = x + label_w;
+            let ctrl_w = cw.saturating_sub(label_w);
+            let feedback_y = inner.bottom().saturating_sub(3);
+            let dim_ai = !f.ai_enabled;
+            for (idx, field) in SETTINGS_FIELDS.iter().copied().enumerate() {
+                let y = inner.y + idx as u16;
+                if y >= feedback_y {
+                    break;
+                }
+                let active = f.active == idx;
+                hits.push(HitZone {
+                    rect: Rect::new(x, y, cw, 1),
+                    hit: Hit::FormField(idx),
+                });
+                let label_style = if active {
+                    Style::default()
+                        .fg(C_ACCENT)
+                        .bg(C_SURFACE)
+                        .add_modifier(bold())
+                } else if dim_ai && field != SettingsField::Enabled {
+                    Style::default().fg(C_FAINT).bg(C_SURFACE)
+                } else {
+                    Style::default().fg(C_MUTED).bg(C_SURFACE)
+                };
+                put_raw(
+                    buf,
+                    x,
+                    y,
+                    label_w.saturating_sub(1),
+                    &format!("{} {}", if active { "▸" } else { " " }, field.label()),
+                    label_style,
+                );
+                match field {
+                    SettingsField::Enabled => {
+                        let (label, style, bg) = if f.ai_enabled {
+                            (
+                                "Enabled",
+                                Style::default().fg(C_GREEN).add_modifier(bold()),
+                                super::C_SUCCESS_BG,
+                            )
+                        } else {
+                            (
+                                "Disabled",
+                                Style::default().fg(C_MUTED).add_modifier(bold()),
+                                C_SURFACE_HI,
+                            )
+                        };
+                        if let Some(r) = pill(buf, cx, y, x + cw, label, style, bg) {
+                            hits.push(HitZone {
+                                rect: r,
+                                hit: Hit::SettingsToggle(idx),
+                            });
+                            let next_x = r.right() + 1;
+                            if next_x + 10 < x + cw {
+                                let note = if f.ai_enabled {
+                                    "default is off"
+                                } else {
+                                    "default: off"
+                                };
+                                put_raw(
+                                    buf,
+                                    next_x,
+                                    y,
+                                    x + cw - next_x,
+                                    note,
+                                    Style::default().fg(C_FAINT).bg(C_SURFACE),
+                                );
+                            }
+                        }
+                    }
+                    SettingsField::Tool => {
+                        let mut px = cx;
+                        for tool in &tools {
+                            let selected = f.tool == tool.kind;
+                            let avail = tool.available();
+                            let label =
+                                format!("{} {}", if avail { "●" } else { "○" }, tool.kind.name());
+                            let (style, bg) = if selected {
+                                (
+                                    Style::default()
+                                        .fg(if avail { C_PURPLE } else { C_AMBER })
+                                        .add_modifier(bold()),
+                                    C_SELECT,
+                                )
+                            } else if avail {
+                                (Style::default().fg(C_TEXT), C_SURFACE_HI)
+                            } else {
+                                (Style::default().fg(C_FAINT), C_SURFACE_HI)
+                            };
+                            if let Some(r) = pill(buf, px, y, x + cw, &label, style, bg) {
+                                hits.push(HitZone {
+                                    rect: r,
+                                    hit: Hit::SettingsTool(tool.kind),
+                                });
+                                px = r.right();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    SettingsField::BinaryOverride => {
+                        let rect = Rect::new(cx, y, ctrl_w, 1);
+                        draw_input(
+                            buf,
+                            rect,
+                            &f.binary_override,
+                            active,
+                            "auto-detect on PATH (optional)",
+                            C_TEXT,
+                            INPUT_BG,
+                        );
+                    }
+                    SettingsField::IncludeSchema
+                    | SettingsField::IncludeSql
+                    | SettingsField::IncludeError => {
+                        let on = match field {
+                            SettingsField::IncludeSchema => f.include_schema,
+                            SettingsField::IncludeSql => f.include_sql,
+                            _ => f.include_last_error,
+                        };
+                        let (label, style, bg) = if on {
+                            (
+                                "Included",
+                                Style::default().fg(C_GREEN).add_modifier(bold()),
+                                super::C_SUCCESS_BG,
+                            )
+                        } else {
+                            (
+                                "Omitted",
+                                Style::default().fg(C_AMBER).add_modifier(bold()),
+                                super::C_WARN_BG,
+                            )
+                        };
+                        if let Some(r) = pill(buf, cx, y, x + cw, label, style, bg) {
+                            hits.push(HitZone {
+                                rect: r,
+                                hit: Hit::SettingsToggle(idx),
+                            });
+                            let next_x = r.right() + 1;
+                            if next_x + 12 < x + cw {
+                                let note = match field {
+                                    SettingsField::IncludeSchema => "tables, views, columns",
+                                    SettingsField::IncludeSql => "current editor SQL",
+                                    _ => "last failed query error",
+                                };
+                                put_raw(
+                                    buf,
+                                    next_x,
+                                    y,
+                                    x + cw - next_x,
+                                    note,
+                                    Style::default().fg(C_FAINT).bg(C_SURFACE),
+                                );
+                            }
+                        }
+                    }
+                    SettingsField::SchemaMax => {
+                        let rect = Rect::new(cx, y, 10, 1);
+                        draw_input(
+                            buf,
+                            rect,
+                            &f.schema_max_chars,
+                            active,
+                            "12000",
+                            C_TEXT,
+                            INPUT_BG,
+                        );
+                        let sx = cx + 12;
+                        if sx + 4 < x + cw {
+                            put_raw(
+                                buf,
+                                sx,
+                                y,
+                                x + cw - sx,
+                                "max schema chars (1000–100000)",
+                                Style::default().fg(C_FAINT).bg(C_SURFACE),
+                            );
+                        }
+                    }
+                    SettingsField::Timeout => {
+                        let rect = Rect::new(cx, y, 6, 1);
+                        draw_input(
+                            buf,
+                            rect,
+                            &f.timeout_seconds,
+                            active,
+                            "120",
+                            C_TEXT,
+                            INPUT_BG,
+                        );
+                        let sx = cx + 8;
+                        if sx + 4 < x + cw {
+                            put_raw(
+                                buf,
+                                sx,
+                                y,
+                                x + cw - sx,
+                                "seconds before abort (10–600)",
+                                Style::default().fg(C_FAINT).bg(C_SURFACE),
+                            );
+                        }
+                    }
+                    SettingsField::Extra => {
+                        let rect = Rect::new(cx, y, ctrl_w, 1);
+                        draw_input(
+                            buf,
+                            rect,
+                            &f.extra_instructions,
+                            active,
+                            "optional style/dialect hints (max 500 chars)",
+                            C_TEXT,
+                            INPUT_BG,
+                        );
+                    }
+                    SettingsField::PageSize => {
+                        let mut px = cx;
+                        for (pi, size) in PAGE_SIZE_OPTIONS.iter().enumerate() {
+                            let selected = f.page_idx == pi;
+                            let (style, bg) = if selected {
+                                (Style::default().fg(C_ACCENT).add_modifier(bold()), C_SELECT)
+                            } else {
+                                (Style::default().fg(C_MUTED), C_SURFACE_HI)
+                            };
+                            if let Some(r) = pill(buf, px, y, x + cw, &size.to_string(), style, bg)
+                            {
+                                hits.push(HitZone {
+                                    rect: r,
+                                    hit: Hit::SettingsPage(pi),
+                                });
+                                px = r.right();
+                            } else {
+                                break;
+                            }
+                        }
+                        if px + 12 < x + cw {
+                            put_raw(
+                                buf,
+                                px + 1,
+                                y,
+                                x + cw - px - 1,
+                                "rows per page",
+                                Style::default().fg(C_FAINT).bg(C_SURFACE),
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Feedback row: validation error, otherwise live tool status.
+            if let Some(err) = &f.error {
+                put(
+                    buf,
+                    x,
+                    feedback_y,
+                    cw,
+                    &format!("✕ {err}"),
+                    Style::default()
+                        .fg(C_RED)
+                        .bg(C_SURFACE)
+                        .add_modifier(bold()),
+                );
+            } else {
+                let tool = tools.iter().find(|t| t.kind == f.tool);
+                let (msg, color) = match tool.and_then(|t| t.path.as_ref()) {
+                    Some(path) => (format!("{} · {}", f.tool.name(), path.display()), C_GREEN),
+                    None => (
+                        format!(
+                            "{} · not available — install it on PATH or set a binary override",
+                            f.tool.name()
+                        ),
+                        C_AMBER,
+                    ),
+                };
+                put(
+                    buf,
+                    x,
+                    feedback_y,
+                    cw,
+                    &msg,
+                    Style::default().fg(color).bg(C_SURFACE),
+                );
+            }
+
+            let btn_y = inner.bottom().saturating_sub(2);
+            let mut bx = x;
+            if let Some(r) = pill(
+                buf,
+                bx,
+                btn_y,
+                x + cw,
+                "Save settings",
+                Style::default().fg(C_DARK).add_modifier(bold()),
+                C_ACCENT,
+            ) {
+                hits.push(HitZone {
+                    rect: r,
+                    hit: Hit::FormSave,
+                });
+                bx = r.right() + 1;
+            }
+            if let Some(r) = pill(
+                buf,
+                bx,
+                btn_y,
+                x + cw,
+                "Cancel",
+                Style::default().fg(C_MUTED),
+                C_SURFACE_HI,
+            ) {
+                hits.push(HitZone {
+                    rect: r,
+                    hit: Hit::FormCancel,
+                });
+            }
+            put_centered(
+                buf,
+                Rect::new(x, inner.bottom() - 1, cw, 1),
+                inner.bottom() - 1,
+                "Tab field · ←→ change · Enter next/save · Ctrl+S save",
+                Style::default().fg(C_FAINT).bg(C_SURFACE),
+            );
+        }),
+        inner,
+    );
+}
 
 fn conn_label(field: ConnField) -> &'static str {
     match field {
@@ -1544,7 +2138,7 @@ fn draw_connection_form(
         Some(Overlay::ConnectionForm(f)) => (f.title().to_string(), f.visible_fields().len()),
         _ => return,
     };
-    let w = area.width.saturating_sub(4).min(66).max(48);
+    let w = area.width.saturating_sub(4).clamp(48, 66);
     let need_inner = (field_count as u16) * 2 + 3;
     let h = (need_inner + 2).min(area.height.saturating_sub(2)).max(10);
     let rect = centered_rect(area, w, h);
@@ -1786,18 +2380,20 @@ fn draw_snippet_form(
         _ => return,
     };
     let preview_n = sql_lines.clamp(1, 4) as u16;
-    let w = area.width.saturating_sub(4).min(60).max(44);
+    let w = area.width.saturating_sub(4).clamp(44, 60);
     let inner_need = 7 + preview_n;
     let h = (inner_need + 2).min(area.height.saturating_sub(2)).max(9);
     let rect = centered_rect(area, w, h);
     layout.modal = Some(rect);
     let block = modal_block(
-        Line::from(vec![
-            Span::styled(
-                if editing { " ◆ Update snippet " } else { " ◆ Save snippet " },
-                Style::default().fg(C_ACCENT).add_modifier(bold()),
-            ),
-        ]),
+        Line::from(vec![Span::styled(
+            if editing {
+                " ◆ Update snippet "
+            } else {
+                " ◆ Save snippet "
+            },
+            Style::default().fg(C_ACCENT).add_modifier(bold()),
+        )]),
         Some(Line::from(Span::styled(
             " Esc cancel ",
             Style::default().fg(C_FAINT),
@@ -1828,7 +2424,10 @@ fn draw_snippet_form(
                 y,
                 cw,
                 "  NAME",
-                Style::default().fg(C_ACCENT).bg(C_SURFACE).add_modifier(bold()),
+                Style::default()
+                    .fg(C_ACCENT)
+                    .bg(C_SURFACE)
+                    .add_modifier(bold()),
             );
             y += 1;
             let input_rect = Rect::new(x, y, cw, 1);
@@ -1849,7 +2448,10 @@ fn draw_snippet_form(
                 y,
                 cw,
                 "  SQL TO SAVE",
-                Style::default().fg(C_FAINT).bg(C_SURFACE).add_modifier(bold()),
+                Style::default()
+                    .fg(C_FAINT)
+                    .bg(C_SURFACE)
+                    .add_modifier(bold()),
             );
             y += 1;
             let feedback_y = inner.bottom().saturating_sub(3);
@@ -1879,7 +2481,10 @@ fn draw_snippet_form(
                     feedback_y,
                     cw,
                     &format!("✕ {err}"),
-                    Style::default().fg(C_RED).bg(C_SURFACE).add_modifier(bold()),
+                    Style::default()
+                        .fg(C_RED)
+                        .bg(C_SURFACE)
+                        .add_modifier(bold()),
                 );
             } else {
                 put(
@@ -1893,7 +2498,11 @@ fn draw_snippet_form(
             }
             let btn_y = inner.bottom().saturating_sub(2);
             let mut bx = x;
-            let label = if f.editing_id.is_some() { "Update" } else { "Save" };
+            let label = if f.editing_id.is_some() {
+                "Update"
+            } else {
+                "Save"
+            };
             if let Some(r) = pill(
                 buf,
                 bx,
@@ -1903,7 +2512,10 @@ fn draw_snippet_form(
                 Style::default().fg(C_DARK).add_modifier(bold()),
                 C_ACCENT,
             ) {
-                hits.push(HitZone { rect: r, hit: Hit::FormSave });
+                hits.push(HitZone {
+                    rect: r,
+                    hit: Hit::FormSave,
+                });
                 bx = r.right() + 1;
             }
             if let Some(r) = pill(
@@ -1915,7 +2527,10 @@ fn draw_snippet_form(
                 Style::default().fg(C_MUTED),
                 C_SURFACE_HI,
             ) {
-                hits.push(HitZone { rect: r, hit: Hit::FormCancel });
+                hits.push(HitZone {
+                    rect: r,
+                    hit: Hit::FormCancel,
+                });
             }
             put_centered(
                 buf,
@@ -1959,7 +2574,7 @@ fn draw_backup_form(
         Some(Overlay::BackupForm(f)) => (f.title().to_string(), f.visible_fields().len()),
         _ => return,
     };
-    let w = area.width.saturating_sub(4).min(68).max(50);
+    let w = area.width.saturating_sub(4).clamp(50, 68);
     let need_inner = field_count as u16 + 3;
     let h = (need_inner + 2).min(area.height.saturating_sub(2)).max(10);
     let rect = centered_rect(area, w, h);
@@ -2267,4 +2882,3 @@ fn draw_backup_form(
         inner,
     );
 }
-
