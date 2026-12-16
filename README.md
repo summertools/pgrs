@@ -29,7 +29,7 @@
 - **内联单元格编辑**：在 Data 中用 `Enter` / `e` / 双击单元格，或右键菜单 `Edit cell…` 开始编辑；编辑栏支持 `Enter` 保存、`Esc` 取消、`F8` 切换 NULL、`Ctrl+U` 清空草稿，以及鼠标点击 `Save` / `Cancel` / `NULL`。只有按保存才会写入数据库；失败时保留草稿并重新打开编辑栏。视图、无主键表与 BLOB 单元格只读。
 - **SQL 片段**：`Ctrl+S` 保存当前编辑器 SQL；左侧 `Saved` 列表按回车加载（不丢撤销历史，`Ctrl+Z` 可恢复之前的编辑器内容）；同名保存即更新；`d` 删除需确认。
 - **查询历史**：最多保留最近 200 条（加密存储），`Ctrl+P → Query history` 打开，回车载入编辑器。
-- **本地 AI 助手（默认关闭）**：`Cmd+,`（或 `Ctrl+,` / `F9`）打开 Settings 启用并详细配置：选择工具、为每个工具设置独立二进制路径、分别控制是否发送 schema / 当前 SQL / 上次错误、schema 字符上限、请求超时（10–600 秒）、额外指令与数据页大小。启用后自动检测 `opencode`、`claude`（Claude Code）、`codex`（Codex CLI），支持 Ask / Explain / Optimize / Fix；`F3` 把回复中的 ```` ```sql ```` 代码块写回编辑器（可撤销）。
+- **本地 AI 助手（默认关闭）**：`Cmd+,`（或 `Ctrl+,` / `F9`）打开 Settings 启用并详细配置：选择工具、为每个工具设置独立模型与二进制路径、分别控制是否发送 schema / 当前 SQL / 上次错误、schema 字符上限、请求超时（10–600 秒）、额外指令与数据页大小。启用后自动检测 `opencode`、`claude`（Claude Code）、`codex`（Codex CLI），支持 Ask / Explain / Optimize / Fix；`F3` 把回复中的 ```` ```sql ```` 代码块写回编辑器（可撤销）。
 - **自动备份任务**：按「每 N 分钟 / 每天 HH:MM / 仅手动」执行，备份到指定文件夹：
   - SQLite：一致性在线备份快照（`PRAGMA integrity_check` 验证）或可移植 SQL dump（可直接用 `sqlite3 new.db < file.sql` 恢复）。
   - PostgreSQL：通过 `pg_dump` 生成 custom 归档（`.dump`）或 plain SQL（`.sql`）。
@@ -185,6 +185,7 @@ Settings 中可配置：
 | --- | --- |
 | `AI ASSISTANT` | Enabled / Disabled（默认 Disabled） |
 | `TOOL` | opencode / Claude Code / Codex CLI；显示当前是否可用 |
+| `MODEL` | 为当前工具指定模型覆盖，留空使用该 CLI 的默认模型；按工具分别保存，并通过独立的 `--model <value>` 参数传给子进程。示例：opencode 用 `provider/model`，Claude 用 `sonnet` 或完整模型名，Codex 用模型 ID。模型名不能包含空格 / 控制字符、非 ASCII 字符或以 `-` 开头（防止被误解析为其他 CLI 选项），最长 160 字符 |
 | `BINARY OVERRIDE` | 为当前工具指定绝对路径或 `~/...` 可执行文件覆盖 `PATH` 探测；需为普通可执行文件，每个工具分别保存 |
 | `CONTEXT: SCHEMA` / `CONTEXT: SQL` / `CONTEXT: LAST ERROR` | 是否把对应上下文放入提示词；关闭的段落根本不进入提示词（不是仅隐藏界面） |
 | `SCHEMA CHAR LIMIT` | schema 上下文字符上限（1000–100000，默认 12000） |
@@ -220,7 +221,7 @@ Settings 中可配置：
 - 锁定（`Ctrl+P → Lock vault` 或点击右上角 `◆ Vault → Lock vault`）会立即关闭数据库会话、丢弃内存中的解密数据并清空编辑器，重新进入需要主密码。有备份在运行时禁止锁定，避免任务状态丢失。
 - **没有后门、没有找回机制、没有云端同步**。忘记主密码 = 数据无法恢复（可以删除 `vault.pgv` 重新开始，但旧数据永久丢失）。
 
-保险库中保存的内容：连接配置（主机 / 端口 / 库 / 用户 / 密码 / SSL 模式 / SQLite 路径）、SQL 片段、备份任务定义与最近一次运行结果、最多 200 条查询历史、上次使用的连接，以及 Settings（AI 开关 / 工具路径 / 上下文开关 / 限额 / 超时 / 额外指令、数据页大小）。
+保险库中保存的内容：连接配置（主机 / 端口 / 库 / 用户 / 密码 / SSL 模式 / SQLite 路径）、SQL 片段、备份任务定义与最近一次运行结果、最多 200 条查询历史、上次使用的连接，以及 Settings（AI 开关 / 首选工具 / 每个工具的模型与路径覆盖 / 上下文开关 / 限额 / 超时 / 额外指令、数据页大小）。
 
 ### 数据库连接
 
@@ -238,7 +239,7 @@ Settings 中可配置：
 ### AI 助手
 
 - **默认关闭、显式启用**：`AiSettings::default().enabled = false`。未启用时不会为了使用而探测 CLI、不会构建提示词或启动子进程；头部显示 `✦ AI off`，工具栏隐藏 AI 按钮；`F2` 只打开 Settings，`F3` / Explain / Optimize / Fix / Ask 均拒绝并说明原因。旧版保险库没有 AI 设置字段也能正常加载（保持关闭）。
-- **配置保存在加密保险库中**：Settings（`Cmd+,` / `Ctrl+,` / `F9`）可调整启用状态、首选工具、每个工具独立的二进制覆盖路径、三个上下文发送开关、schema 字符上限、超时、额外指令与数据页大小。二进制覆盖必须是绝对路径或 `~/...` 的普通可执行文件，非法路径在保存时内联报错。
+- **配置保存在加密保险库中**：Settings（`Cmd+,` / `Ctrl+,` / `F9`）可调整启用状态、首选工具、每个工具独立的模型与二进制覆盖路径、三个上下文发送开关、schema 字符上限、超时、额外指令与数据页大小。二进制覆盖必须是绝对路径或 `~/...` 的普通可执行文件；模型名会在保存与运行前校验（无空格 / 控制字符 / 前导 `-`），并作为独立的 `--model` 参数传入（不经过 shell），非法配置在保存时内联报错并拒绝启动请求。
 - **上下文最小化且可关闭**：schema 摘要、当前编辑器 SQL、最近一次失败错误各自有独立开关；关闭的段落在构造提示词时直接省略（不会发送后再隐藏）。`Explain` / `Optimize` / `Fix` 需要 SQL 上下文，`Fix` 还需要错误上下文，缺失时在启动任何进程前拒绝。schema 文本按配置的上限截断。
 - pgrs 不内置任何 API Key，也不直接调用模型 API。它只调用你机器上**已经安装并登录**的本地 CLI：
   - `opencode run --agent plan --format default`（读取 stdin 提示词；`plan` 为内置只读规划代理）
@@ -302,16 +303,16 @@ cargo test --locked --all-targets      # 单元测试 + 无头 UI/交互测试�
 cargo build --release --locked
 ```
 
-测试覆盖（默认运行 90 个用例，耗时 < 1 秒）：
+测试覆盖（默认运行 92 个用例，耗时 < 1 秒）：
 
 - `src/vault.rs`：加解密往返、错误密码、头部 / 密文篡改、文件权限、恶意 KDF 参数、损坏文件、密码规则、Debug 脱敏、旧设置兼容。
 - `src/sql.rs`：语句分割（字符串、注释、PostgreSQL dollar-quote、SQLite `CREATE TRIGGER ... BEGIN ... END`）、高亮 span 连续性、PostgreSQL 字面量转义。
 - `src/editor.rs`：多行编辑、撤销合并与独立撤销边界、选择、Unicode 宽度光标定位、鼠标拖选、自动缩进、输入上限。
 - `src/db/sqlite.rs`：建 schema、查询、多语句、DML 影响行数、触发器、错误定位、行/字节截断、分页过滤排序、只读 / 非数据库文件拒绝、`create_database`（有效头部 / `0600` / 不覆盖已有文件 / 不创建父目录）、内联 `update_cell`（单行 / NULL / 复合主键 / UNIQUE 冲突 / 过期主键 / 视图与无主键拒绝 / NUL 拒绝）。
-- `src/forms.rs`：连接表单校验（含缺失 SQLite 文件的两步计划）、Settings 表单（默认关闭、上下文开关、限额 / 超时 / 额外指令校验、每个工具的路径覆盖）、备份表单、片段校验。
+- `src/forms.rs`：连接表单校验（含缺失 SQLite 文件的两步计划）、Settings 表单（默认关闭、上下文开关、限额 / 超时 / 额外指令校验、每个工具的模型与路径覆盖校验）、备份表单、片段校验。
 - `src/backup.rs`：快照一致性与 `integrity_check`、SQL dump 恢复到全新库（触发器 / 生成列 / NUL / 非法 UTF-8 / 序列）、保留策略、调度时间计算、临时文件清理、`pg_dump` 参数 / 环境构造。
-- `src/ai.rs`：ANSI / UTF-8 跨分块清理、SQL 代码块提取、提示词内容、隐私开关裁剪 schema / SQL / 错误、限制截断、工具路径覆盖探测、参数构造、伪 CLI 的流式输出 / 失败 / 取消 / 超时 / 启动失败。
-- `tests/ui.rs`（14 个）：用 ratatui `TestBackend` 驱动真实 `App` 与 `ui::draw`，覆盖 80×24 / 100×30 / 140×42 三种尺寸下的所有工作区与所有弹窗渲染、点击表头 / 标签 / 单元格、双击、右键菜单、命令面板、过滤 / 排序 / 分页、快捷键、真实 SQLite 备份任务与调度、锁屏设置 / 错误密码 / 解锁流程、AI 插入 SQL 与撤销；新增 Settings 快捷键 / 默认关闭 / 加密持久化、上下文开关 UI 拒绝、SQLite 二次确认创建与已有文件直开、键盘与鼠标内联编辑 / NULL / 冲突重开草稿 / 只读保护。
+- `src/ai.rs`：ANSI / UTF-8 跨分块清理、SQL 代码块提取、提示词内容、隐私开关裁剪 schema / SQL / 错误、限制截断、工具路径覆盖探测、模型名校验与 `--model` 参数构造及子进程参数传递、伪 CLI 的流式输出 / 失败 / 取消 / 超时 / 启动失败。
+- `tests/ui.rs`（14 个）：用 ratatui `TestBackend` 驱动真实 `App` 与 `ui::draw`，覆盖 80×24 / 100×30 / 140×42 三种尺寸下的所有工作区与所有弹窗渲染、点击表头 / 标签 / 单元格、双击、右键菜单、命令面板、过滤 / 排序 / 分页、快捷键、真实 SQLite 备份任务与调度、锁屏设置 / 错误密码 / 解锁流程、AI 插入 SQL 与撤销；新增 Settings 快捷键 / 默认关闭 / 模型与加密持久化、上下文开关 UI 拒绝、SQLite 二次确认创建与已有文件直开、键盘与鼠标内联编辑 / NULL / 冲突重开草稿 / 只读保护。
 - `tests/postgres_live.rs`（6 个，需显式启用）：真实 PostgreSQL 连接、TLS 证书校验（信任与拒绝）、类型读取、主键识别、多语句 / 错误 DETAIL、10,000 行截断后连接仍可用、表浏览分页过滤、内联 `update_cell`（转义 / 类型转换 / 约束与外键错误 / 主键修改 / 过期主键 / 视图与 NUL 拒绝 / 恢复数据）、`pg_dump` 自定义归档 / SQL dump / 保留策略 / 失败清理，以及 App 级别的数据浏览与备份任务。
 
 实时 PostgreSQL 测试（不会在普通 `cargo test` 中运行）使用 `tests/fixtures/seed_postgres.sql` 初始化 `pgrs_demo` 数据库：
@@ -345,7 +346,7 @@ src/
     sqlite.rs   SQLite 会话、schema、执行、表数据、值格式化
     postgres.rs PostgreSQL 会话、TLS、schema、简单查询流、表数据
   backup.rs     调度计算、在线快照、SQL dump、pg_dump、保留策略、原子发布
-  ai.rs         工具探测、提示词、SQL 提取、ANSI 清理、子进程流式执行与取消
+  ai.rs         工具探测、模型名校验、提示词、SQL 提取、ANSI 清理、子进程流式执行与取消
   sql.rs        词法分割 / 高亮 / 标识符与字面量引用
   editor.rs     单行 Input 与多行 TextEditor（Unicode 宽度、撤销栈、选区、鼠标）
   forms.rs      表单模型与校验（连接 / Settings / 备份 / 片段）、命令 / 命令面板、确认 / 消息 / 上下文菜单

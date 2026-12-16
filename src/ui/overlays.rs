@@ -915,7 +915,7 @@ fn help_lines() -> Vec<Line<'static>> {
         ),
         item(
             "Cmd+, / Ctrl+, / F9",
-            "Settings: AI assistant (off by default), context, tool paths, data page size",
+            "Settings: AI assistant (off by default), model, context, tool paths, data page size",
         ),
         item("F1", "This help"),
         item(
@@ -1082,7 +1082,7 @@ fn help_lines() -> Vec<Line<'static>> {
         section("AI ASSISTANT (OFF BY DEFAULT)"),
         item(
             "Cmd+, / Ctrl+, / F9",
-            "Settings: enable AI, choose tool, binary override, context switches, limits, timeout",
+            "Settings: enable AI, choose tool and model, binary override, context switches, limits, timeout",
         ),
         item(
             "F2",
@@ -1102,7 +1102,7 @@ fn help_lines() -> Vec<Line<'static>> {
             "Scroll the response while the prompt is focused; wheel also scrolls output",
         ),
         note(
-            "The assistant launches nothing until enabled in Settings. Schema, current SQL and last-error context can each be switched off; binary paths can be overridden per tool; requests time out after the configured 10–600 seconds.",
+            "The assistant launches nothing until enabled in Settings. Schema, current SQL and last-error context can each be switched off; binary paths and model names can be overridden per tool; requests time out after the configured 10–600 seconds.",
         ),
         note(
             "Only enabled context sections are placed in the prompt (never passwords or row data). Each call runs in a temporary directory with DB credential env vars removed.",
@@ -1778,11 +1778,26 @@ fn draw_settings_form(
             let ctrl_w = cw.saturating_sub(label_w);
             let feedback_y = inner.bottom().saturating_sub(3);
             let dim_ai = !f.ai_enabled;
-            for (idx, field) in SETTINGS_FIELDS.iter().copied().enumerate() {
-                let y = inner.y + idx as u16;
-                if y >= feedback_y {
-                    break;
-                }
+            // At very small terminal heights, scroll the field window so the
+            // active field always stays visible instead of being clipped.
+            let visible_rows = feedback_y.saturating_sub(inner.y) as usize;
+            let total_fields = SETTINGS_FIELDS.len();
+            let first_field = if visible_rows == 0 {
+                0
+            } else if f.active >= visible_rows {
+                (f.active + 1 - visible_rows).min(total_fields.saturating_sub(visible_rows))
+            } else {
+                0
+            };
+            for (slot, (idx, field)) in SETTINGS_FIELDS
+                .iter()
+                .copied()
+                .enumerate()
+                .skip(first_field)
+                .take(visible_rows)
+                .enumerate()
+            {
+                let y = inner.y + slot as u16;
                 let active = f.active == idx;
                 hits.push(HitZone {
                     rect: Rect::new(x, y, cw, 1),
@@ -1873,6 +1888,23 @@ fn draw_settings_form(
                                 break;
                             }
                         }
+                    }
+                    SettingsField::Model => {
+                        let rect = Rect::new(cx, y, ctrl_w, 1);
+                        let placeholder = match f.tool {
+                            ai::ToolKind::Opencode => "provider/model (blank = tool default)",
+                            ai::ToolKind::Claude => "alias or model name (blank = default)",
+                            ai::ToolKind::Codex => "model id (blank = tool default)",
+                        };
+                        draw_input(
+                            buf,
+                            rect,
+                            &f.model_override,
+                            active,
+                            placeholder,
+                            C_TEXT,
+                            INPUT_BG,
+                        );
                     }
                     SettingsField::BinaryOverride => {
                         let rect = Rect::new(cx, y, ctrl_w, 1);

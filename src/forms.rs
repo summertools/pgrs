@@ -1157,6 +1157,7 @@ pub const PAGE_SIZE_OPTIONS: [u32; 4] = [50, 100, 200, 500];
 pub enum SettingsField {
     Enabled,
     Tool,
+    Model,
     BinaryOverride,
     IncludeSchema,
     IncludeSql,
@@ -1167,9 +1168,10 @@ pub enum SettingsField {
     PageSize,
 }
 
-pub const SETTINGS_FIELDS: [SettingsField; 10] = [
+pub const SETTINGS_FIELDS: [SettingsField; 11] = [
     SettingsField::Enabled,
     SettingsField::Tool,
+    SettingsField::Model,
     SettingsField::BinaryOverride,
     SettingsField::IncludeSchema,
     SettingsField::IncludeSql,
@@ -1185,6 +1187,7 @@ impl SettingsField {
         match self {
             Self::Enabled => "AI ASSISTANT",
             Self::Tool => "TOOL",
+            Self::Model => "MODEL",
             Self::BinaryOverride => "BINARY OVERRIDE",
             Self::IncludeSchema => "CONTEXT: SCHEMA",
             Self::IncludeSql => "CONTEXT: SQL",
@@ -1207,6 +1210,8 @@ impl SettingsField {
 pub struct SettingsForm {
     pub ai_enabled: bool,
     pub tool: ToolKind,
+    pub model_override: Input,
+    pub tool_models: BTreeMap<String, String>,
     pub binary_override: Input,
     pub tool_paths: BTreeMap<String, String>,
     pub include_schema: bool,
@@ -1233,6 +1238,12 @@ impl SettingsForm {
             .get(tool.key())
             .cloned()
             .unwrap_or_default();
+        let model = settings
+            .ai
+            .tool_models
+            .get(tool.key())
+            .cloned()
+            .unwrap_or_default();
         let page_idx = PAGE_SIZE_OPTIONS
             .iter()
             .position(|p| *p == settings.data_page_size)
@@ -1240,6 +1251,8 @@ impl SettingsForm {
         Self {
             ai_enabled: settings.ai.enabled,
             tool,
+            model_override: Input::with_value(model, false),
+            tool_models: settings.ai.tool_models.clone(),
             binary_override: Input::with_value(binary, false),
             tool_paths: settings.ai.tool_paths.clone(),
             include_schema: settings.ai.include_schema,
@@ -1287,6 +1300,12 @@ impl SettingsForm {
         } else {
             self.tool_paths.insert(self.tool.key().to_string(), value);
         }
+        let model = self.model_override.value.trim().to_string();
+        if model.is_empty() {
+            self.tool_models.remove(self.tool.key());
+        } else {
+            self.tool_models.insert(self.tool.key().to_string(), model);
+        }
     }
 
     pub fn select_tool(&mut self, kind: ToolKind) {
@@ -1295,6 +1314,12 @@ impl SettingsForm {
             self.tool = kind;
             let next = self.tool_paths.get(kind.key()).cloned().unwrap_or_default();
             self.binary_override.set(next);
+            let next_model = self
+                .tool_models
+                .get(kind.key())
+                .cloned()
+                .unwrap_or_default();
+            self.model_override.set(next_model);
             self.error = None;
         }
     }
@@ -1329,8 +1354,21 @@ impl SettingsForm {
         map
     }
 
+    /// Models including the current (possibly unsaved) model draft.
+    pub fn effective_models(&self) -> BTreeMap<String, String> {
+        let mut map = self.tool_models.clone();
+        let value = self.model_override.value.trim();
+        if value.is_empty() {
+            map.remove(self.tool.key());
+        } else {
+            map.insert(self.tool.key().to_string(), value.to_string());
+        }
+        map
+    }
+
     pub fn active_input_mut(&mut self) -> Option<&mut Input> {
         match self.active_field() {
+            SettingsField::Model => Some(&mut self.model_override),
             SettingsField::BinaryOverride => Some(&mut self.binary_override),
             SettingsField::SchemaMax => Some(&mut self.schema_max_chars),
             SettingsField::Timeout => Some(&mut self.timeout_seconds),
@@ -1387,6 +1425,16 @@ impl SettingsForm {
         }
         overrides.retain(|_, v| !v.trim().is_empty());
 
+        let mut models = BTreeMap::new();
+        for (key, value) in self.effective_models() {
+            if value.trim().is_empty() {
+                continue;
+            }
+            let normalized =
+                crate::ai::validate_model_name(&value).map_err(|e| format!("{key}: {e}"))?;
+            models.insert(key, normalized);
+        }
+
         let max_chars = parse_u32_range(
             &self.schema_max_chars.value,
             1_000,
@@ -1416,6 +1464,7 @@ impl SettingsForm {
             timeout_seconds: timeout,
             extra_instructions: extra,
             tool_paths: overrides,
+            tool_models: models,
         };
         settings.data_page_size = page_size;
         Ok(settings)
@@ -1837,6 +1886,7 @@ mod tests {
         assert_eq!(d.ai.timeout_seconds, 120);
         assert_eq!(d.data_page_size, 100);
         assert!(d.ai.tool_paths.is_empty());
+        assert!(d.ai.tool_models.is_empty());
 
         // Vault payloads written before the AI settings existed must load with
         // AI disabled and all other defaults intact.
@@ -1845,6 +1895,7 @@ mod tests {
                 .unwrap();
         assert_eq!(old.last_connection_id.as_deref(), Some("c1"));
         assert!(!old.ai.enabled);
+        assert!(old.ai.tool_models.is_empty());
         assert_eq!(old.data_page_size, 100);
 
         let form = SettingsForm::from_settings(&old);
@@ -1852,6 +1903,7 @@ mod tests {
         assert_eq!(form.tool, ToolKind::Opencode);
         assert_eq!(form.page_idx, 1);
         assert!(form.binary_override.value.is_empty());
+        assert!(form.model_override.value.is_empty());
     }
 
     #[test]
@@ -1865,6 +1917,8 @@ mod tests {
         assert!(form.change_active(true));
         assert!(form.ai_enabled);
         form.select_tool(ToolKind::Codex);
+        form.set_active_field(SettingsField::Model);
+        form.model_override.set("gpt-5-codex");
         form.cycle_page(true); // 100 -> 200
         form.set_active_field(SettingsField::IncludeSchema);
         assert!(form.change_active(true));
@@ -1887,6 +1941,10 @@ mod tests {
         assert_eq!(out.ai.extra_instructions, "Prefer explicit JOIN syntax.");
         assert_eq!(out.data_page_size, 200);
         assert!(out.ai.tool_paths.is_empty());
+        assert_eq!(
+            out.ai.tool_models.get("codex").map(String::as_str),
+            Some("gpt-5-codex")
+        );
 
         // Validation errors keep the user in the form.
         let mut bad = SettingsForm::from_settings(&out);
@@ -1907,6 +1965,14 @@ mod tests {
                 .contains("Extra instructions")
         );
         bad.extra_instructions.set("ok");
+        bad.set_active_field(SettingsField::Model);
+        bad.model_override.set("two words");
+        let err = bad.validate(&out).unwrap_err();
+        assert!(err.contains("codex:") && err.contains("spaces"), "{err}");
+        bad.model_override.set("-flag");
+        assert!(bad.validate(&out).unwrap_err().contains("start with '-'"));
+        bad.model_override.set(" gpt-5-codex ");
+        assert!(bad.validate(&out).is_ok(), "trimmed valid model accepted");
         bad.binary_override.set("relative/path/opencode");
         assert!(bad.validate(&out).unwrap_err().contains("absolute"));
         bad.binary_override.set("/definitely/not/a/real/opencode");
@@ -1930,12 +1996,16 @@ mod tests {
         let existing = Settings::default();
         let mut form = SettingsForm::from_settings(&existing);
         form.binary_override.set(script_a.to_string_lossy());
-        // Switching tools stores the draft under opencode and loads claude's (empty).
+        form.model_override.set("provider/model-a");
+        // Switching tools stores the drafts under opencode and loads claude's (empty).
         form.select_tool(ToolKind::Claude);
         assert!(form.binary_override.value.is_empty());
+        assert!(form.model_override.value.is_empty());
         form.binary_override.set(script_b.to_string_lossy());
+        form.model_override.set("sonnet");
         form.select_tool(ToolKind::Opencode);
         assert_eq!(form.binary_override.value, script_a.to_string_lossy());
+        assert_eq!(form.model_override.value, "provider/model-a");
         let out = form.validate(&existing).unwrap();
         let canonical_a = std::fs::canonicalize(&script_a)
             .unwrap()
@@ -1954,10 +2024,23 @@ mod tests {
             Some(canonical_b.as_str())
         );
         assert!(!out.ai.tool_paths.contains_key("codex"));
+        assert_eq!(
+            out.ai.tool_models.get("opencode").map(String::as_str),
+            Some("provider/model-a")
+        );
+        assert_eq!(
+            out.ai.tool_models.get("claude").map(String::as_str),
+            Some("sonnet")
+        );
+        assert!(!out.ai.tool_models.contains_key("codex"));
 
         // Non-executable / directory overrides are rejected with a useful message.
         let mut bad = SettingsForm::from_settings(&out);
         bad.select_tool(ToolKind::Codex);
+        bad.model_override.set("bad model");
+        let err = bad.validate(&out).unwrap_err();
+        assert!(err.contains("codex:") && err.contains("spaces"), "{err}");
+        bad.model_override.clear();
         bad.binary_override.set(plain.to_string_lossy());
         let err = bad.validate(&out).unwrap_err();
         assert!(err.contains("not executable"), "{err}");
@@ -1970,6 +2053,8 @@ mod tests {
         let cleared = bad.validate(&out).unwrap();
         assert!(!cleared.ai.tool_paths.contains_key("codex"));
         assert!(cleared.ai.tool_paths.contains_key("opencode"));
+        assert!(!cleared.ai.tool_models.contains_key("codex"));
+        assert!(cleared.ai.tool_models.contains_key("claude"));
     }
 
     #[test]

@@ -48,6 +48,37 @@ impl ToolKind {
     }
 }
 
+/// Maximum length (in Unicode scalar values) of a configured model name.
+pub const MAX_MODEL_NAME_CHARS: usize = 160;
+
+/// Validate and normalize a per-tool model override. Model names are passed as
+/// a single `--model` argument (never through a shell); this rejects values
+/// that could be misread as another CLI flag or break terminal/argv hygiene.
+pub fn validate_model_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Model name cannot be empty.".into());
+    }
+    if trimmed.chars().count() > MAX_MODEL_NAME_CHARS {
+        return Err(format!(
+            "Model name is too long (max {MAX_MODEL_NAME_CHARS} characters)."
+        ));
+    }
+    if trimmed.starts_with('-') {
+        return Err("Model name cannot start with '-'.".into());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || !c.is_ascii())
+    {
+        return Err(
+            "Model name must be printable ASCII without spaces (e.g. provider/model or an alias)."
+                .into(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
 #[derive(Clone, Debug)]
 pub struct ToolInfo {
     pub kind: ToolKind,
@@ -151,48 +182,68 @@ struct CommandSpec {
     stdin_prompt: bool,
 }
 
+fn model_args(model: Option<&str>) -> Vec<OsString> {
+    match model {
+        Some(model) => vec![OsString::from("--model"), OsString::from(model)],
+        None => Vec::new(),
+    }
+}
+
 /// Build the argument vector for a tool. Prompts are passed via stdin for
 /// `opencode`/`claude` (no argv length limits, not visible in `ps`) and as a
-/// single positional argument for `codex exec`.
-fn command_spec(tool: ToolKind, prompt: &str) -> CommandSpec {
+/// single positional argument for `codex exec`. An optional configured model
+/// is passed as a separate `--model <value>` argument (no shell involved).
+fn command_spec(tool: ToolKind, prompt: &str, model: Option<&str>) -> CommandSpec {
     match tool {
         // `plan` is a built-in read-only agent; the temp working directory is
         // empty, and DB credential env vars are scrubbed before spawning.
-        ToolKind::Opencode => CommandSpec {
-            args: vec![
+        ToolKind::Opencode => {
+            let mut args: Vec<OsString> = vec![
                 "run".into(),
                 "--agent".into(),
                 "plan".into(),
                 "--format".into(),
                 "default".into(),
-            ],
-            stdin_prompt: true,
-        },
+            ];
+            args.extend(model_args(model));
+            CommandSpec {
+                args,
+                stdin_prompt: true,
+            }
+        }
         // Disable all built-in Claude Code tools: this integration is strictly
         // one-shot text generation, never file or shell editing.
-        ToolKind::Claude => CommandSpec {
-            args: vec![
-                "-p".into(),
+        ToolKind::Claude => {
+            let mut args: Vec<OsString> = vec!["-p".into()];
+            args.extend(model_args(model));
+            args.extend([
                 "--output-format".into(),
                 "text".into(),
                 "--no-session-persistence".into(),
                 "--tools".into(),
                 "".into(),
-            ],
-            stdin_prompt: true,
-        },
-        ToolKind::Codex => CommandSpec {
-            args: vec![
-                "exec".into(),
+            ]);
+            CommandSpec {
+                args,
+                stdin_prompt: true,
+            }
+        }
+        ToolKind::Codex => {
+            let mut args: Vec<OsString> = vec!["exec".into()];
+            args.extend(model_args(model));
+            args.extend([
                 "--skip-git-repo-check".into(),
                 "--sandbox".into(),
                 "read-only".into(),
                 "--color".into(),
                 "never".into(),
                 prompt.into(),
-            ],
-            stdin_prompt: false,
-        },
+            ]);
+            CommandSpec {
+                args,
+                stdin_prompt: false,
+            }
+        }
     }
 }
 
@@ -578,17 +629,32 @@ fn clean_stderr(raw: &str) -> String {
     clip_chars(trimmed, 2000)
 }
 
+/// One AI CLI invocation: tool, resolved program path, prompt, optional model
+/// override, run identifier and timeout.
+pub struct AiRunRequest {
+    pub tool: ToolKind,
+    pub program: PathBuf,
+    pub prompt: String,
+    pub model: Option<String>,
+    pub run_id: u64,
+    pub timeout: Duration,
+}
+
 /// Run one AI CLI call, streaming sanitized stdout chunks and a final result.
 /// Never panics; spawn/write/exit failures become `AiResult { ok: false, .. }`.
 pub async fn run_and_stream(
-    tool: ToolKind,
-    program: PathBuf,
-    prompt: String,
-    run_id: u64,
+    request: AiRunRequest,
     mut cancel: oneshot::Receiver<()>,
-    timeout: Duration,
     tx: mpsc::UnboundedSender<AiUpdate>,
 ) {
+    let AiRunRequest {
+        tool,
+        program,
+        prompt,
+        model,
+        run_id,
+        timeout,
+    } = request;
     let started = Instant::now();
     let finish = |ok: bool, exit_code: Option<i32>, error: Option<String>| AiUpdate::Done {
         run_id,
@@ -611,7 +677,7 @@ pub async fn run_and_stream(
             return;
         }
     };
-    let spec = command_spec(tool, &prompt);
+    let spec = command_spec(tool, &prompt, model.as_deref());
     let mut cmd = Command::new(&program);
     cmd.args(&spec.args)
         .current_dir(workdir.path())
@@ -901,7 +967,7 @@ mod tests {
 
     #[test]
     fn command_specs_avoid_shell_and_hide_prompt_where_possible() {
-        let spec = command_spec(ToolKind::Opencode, "SELECT 1");
+        let spec = command_spec(ToolKind::Opencode, "SELECT 1", None);
         assert!(spec.stdin_prompt);
         assert_eq!(
             spec.args,
@@ -913,17 +979,74 @@ mod tests {
                 OsString::from("default")
             ]
         );
-        let spec = command_spec(ToolKind::Claude, "SELECT 1");
+        let spec = command_spec(ToolKind::Claude, "SELECT 1", None);
         assert!(spec.stdin_prompt);
         assert!(spec.args.contains(&OsString::from("-p")));
         assert_eq!(
             spec.args.iter().rev().take(2).cloned().collect::<Vec<_>>(),
             vec![OsString::from(""), OsString::from("--tools")]
         );
-        let spec = command_spec(ToolKind::Codex, "SELECT 1");
+        let spec = command_spec(ToolKind::Codex, "SELECT 1", None);
         assert!(!spec.stdin_prompt);
         assert_eq!(spec.args.last(), Some(&OsString::from("SELECT 1")));
         assert!(spec.args.contains(&OsString::from("read-only")));
+
+        // Configured models are appended as a single `--model <value>` pair
+        // for every tool, and the prompt/codex positional remains last.
+        let spec = command_spec(
+            ToolKind::Opencode,
+            "SELECT 1",
+            Some("anthropic/claude-sonnet-4-5"),
+        );
+        let pos = spec.args.iter().position(|a| a == "--model").unwrap();
+        assert_eq!(
+            spec.args[pos + 1],
+            OsString::from("anthropic/claude-sonnet-4-5")
+        );
+        assert!(spec.args.contains(&OsString::from("--format")));
+        assert!(spec.args.contains(&OsString::from("default")));
+        assert!(spec.args.contains(&OsString::from("plan")));
+        let spec = command_spec(ToolKind::Claude, "SELECT 1", Some("sonnet"));
+        let pos = spec.args.iter().position(|a| a == "--model").unwrap();
+        assert_eq!(spec.args[pos + 1], OsString::from("sonnet"));
+        assert_eq!(
+            spec.args.iter().rev().take(2).cloned().collect::<Vec<_>>(),
+            vec![OsString::from(""), OsString::from("--tools")]
+        );
+        let spec = command_spec(ToolKind::Codex, "SELECT 1", Some("gpt-5-codex"));
+        let pos = spec.args.iter().position(|a| a == "--model").unwrap();
+        assert_eq!(spec.args[pos + 1], OsString::from("gpt-5-codex"));
+        assert_eq!(spec.args.last(), Some(&OsString::from("SELECT 1")));
+    }
+
+    #[test]
+    fn model_name_validation_rejects_unsafe_or_malformed_values() {
+        assert_eq!(
+            validate_model_name(" anthropic/claude-sonnet-4.5 ").unwrap(),
+            "anthropic/claude-sonnet-4.5"
+        );
+        for ok in [
+            "sonnet",
+            "gpt-5-codex",
+            "openrouter/openai/gpt-5",
+            "llama3.2:latest",
+            "model@2025-01",
+        ] {
+            assert!(validate_model_name(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "   ",
+            "-p",
+            "--dangerously-skip-permissions",
+            "two words",
+            "line\nbreak",
+            "tab\there",
+            "模型",
+            &"x".repeat(MAX_MODEL_NAME_CHARS + 1),
+        ] {
+            assert!(validate_model_name(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[cfg(unix)]
@@ -947,12 +1070,15 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (_cancel_tx, cancel_rx) = oneshot::channel();
         run_and_stream(
-            ToolKind::Opencode,
-            script,
-            "hello".into(),
-            7,
+            AiRunRequest {
+                tool: ToolKind::Opencode,
+                program: script,
+                prompt: "hello".into(),
+                model: None,
+                run_id: 7,
+                timeout: Duration::from_secs(30),
+            },
             cancel_rx,
-            Duration::from_secs(30),
             tx,
         )
         .await;
@@ -978,6 +1104,45 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn configured_model_is_passed_to_the_tool_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_script(
+            dir.path(),
+            "claude",
+            "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' \"$@\"\n",
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        run_and_stream(
+            AiRunRequest {
+                tool: ToolKind::Claude,
+                program: script,
+                prompt: "hello".into(),
+                model: Some("sonnet".into()),
+                run_id: 12,
+                timeout: Duration::from_secs(30),
+            },
+            cancel_rx,
+            tx,
+        )
+        .await;
+        let mut text = String::new();
+        let mut done = None;
+        while let Some(upd) = rx.recv().await {
+            match upd {
+                AiUpdate::Chunk { text: t, .. } => text.push_str(&t),
+                AiUpdate::Done { result, .. } => done = Some(result),
+            }
+        }
+        assert!(done.unwrap().ok);
+        let lines: Vec<&str> = text.lines().collect();
+        let pos = lines.iter().position(|l| *l == "--model").unwrap();
+        assert_eq!(lines[pos + 1], "sonnet");
+        assert!(lines.contains(&"-p"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn failing_tool_reports_stderr_and_kill_cleans_up() {
         let dir = tempfile::tempdir().unwrap();
         let script = write_script(
@@ -988,12 +1153,15 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (_cancel_tx, cancel_rx) = oneshot::channel();
         run_and_stream(
-            ToolKind::Claude,
-            script,
-            "hello".into(),
-            1,
+            AiRunRequest {
+                tool: ToolKind::Claude,
+                program: script,
+                prompt: "hello".into(),
+                model: None,
+                run_id: 1,
+                timeout: Duration::from_secs(30),
+            },
             cancel_rx,
-            Duration::from_secs(30),
             tx,
         )
         .await;
@@ -1013,12 +1181,15 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let handle = tokio::spawn(run_and_stream(
-            ToolKind::Claude,
-            script,
-            "hello".into(),
-            2,
+            AiRunRequest {
+                tool: ToolKind::Claude,
+                program: script,
+                prompt: "hello".into(),
+                model: None,
+                run_id: 2,
+                timeout: Duration::from_secs(30),
+            },
             cancel_rx,
-            Duration::from_secs(30),
             tx,
         ));
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
@@ -1046,12 +1217,15 @@ mod tests {
         let (_cancel_tx, cancel_rx) = oneshot::channel();
         let started = std::time::Instant::now();
         run_and_stream(
-            ToolKind::Claude,
-            script,
-            "hello".into(),
-            9,
+            AiRunRequest {
+                tool: ToolKind::Claude,
+                program: script,
+                prompt: "hello".into(),
+                model: None,
+                run_id: 9,
+                timeout: Duration::from_millis(150),
+            },
             cancel_rx,
-            Duration::from_millis(150),
             tx,
         )
         .await;
@@ -1073,12 +1247,15 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (_cancel_tx, cancel_rx) = oneshot::channel();
         run_and_stream(
-            ToolKind::Codex,
-            PathBuf::from("/definitely/not/a/real/codex-binary"),
-            "hello".into(),
-            3,
+            AiRunRequest {
+                tool: ToolKind::Codex,
+                program: PathBuf::from("/definitely/not/a/real/codex-binary"),
+                prompt: "hello".into(),
+                model: None,
+                run_id: 3,
+                timeout: Duration::from_secs(30),
+            },
             cancel_rx,
-            Duration::from_secs(30),
             tx,
         )
         .await;

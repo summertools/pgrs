@@ -2719,6 +2719,25 @@ impl App {
         let sql = self.editor.text();
         let question = self.ai.prompt.value.trim().to_string();
         let ai_settings = self.data.settings.ai.clone();
+        let model = match ai_settings
+            .tool_models
+            .get(tool.kind.key())
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            Some(raw) => match ai::validate_model_name(raw) {
+                Ok(model) => Some(model),
+                Err(e) => {
+                    self.toast_error(format!(
+                        "Invalid model configured for {} in Settings: {e}",
+                        tool.kind.name()
+                    ));
+                    return;
+                }
+            },
+            None => None,
+        };
         match action {
             AiAction::Ask if question.is_empty() => {
                 self.focus = Focus::AiPrompt;
@@ -2807,9 +2826,13 @@ impl App {
         } else {
             "no schema".to_string()
         };
+        let tool_label = match &model {
+            Some(model) => format!("{} ({model})", tool.kind.name()),
+            None => tool.kind.name().to_string(),
+        };
         self.ai.context_note = format!(
             "{} · {} · {}{}",
-            tool.kind.name(),
+            tool_label,
             engine,
             schema_note,
             match action {
@@ -2835,12 +2858,15 @@ impl App {
             }
         });
         tokio::spawn(ai::run_and_stream(
-            tool.kind,
-            program,
-            prompt,
-            run_id,
+            ai::AiRunRequest {
+                tool: tool.kind,
+                program,
+                prompt,
+                model,
+                run_id,
+                timeout: Duration::from_secs(ai_settings.timeout_seconds.max(1) as u64),
+            },
             cancel_rx,
-            Duration::from_secs(ai_settings.timeout_seconds.max(1) as u64),
             ai_tx,
         ));
     }

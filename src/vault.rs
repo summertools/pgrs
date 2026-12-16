@@ -378,6 +378,9 @@ pub struct AiSettings {
     /// Optional per-tool executable overrides, keyed by tool key
     /// (`opencode`, `claude`, `codex`). Empty means auto-detect on PATH.
     pub tool_paths: std::collections::BTreeMap<String, String>,
+    /// Optional per-tool model overrides, keyed by tool key. Empty means use
+    /// the CLI's default model.
+    pub tool_models: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for AiSettings {
@@ -391,6 +394,7 @@ impl Default for AiSettings {
             timeout_seconds: default_timeout_seconds(),
             extra_instructions: String::new(),
             tool_paths: std::collections::BTreeMap::new(),
+            tool_models: std::collections::BTreeMap::new(),
         }
     }
 }

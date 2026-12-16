@@ -418,6 +418,7 @@ async fn renders_every_workspace_and_overlay_without_panicking() {
     assert!(settings_text.contains("AI ASSISTANT"), "{settings_text}");
     assert!(settings_text.contains("Disabled"), "{settings_text}");
     assert!(settings_text.contains("BINARY OVERRIDE"), "{settings_text}");
+    assert!(settings_text.contains("MODEL"), "{settings_text}");
     app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
 
     app.data.settings.ai.enabled = true;
@@ -1167,6 +1168,8 @@ async fn settings_shortcuts_default_off_and_persistence() {
     app.handle_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
     app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE)); // Tool
     app.handle_key(key(KeyCode::Right, KeyModifiers::NONE)); // Claude
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE)); // Model
+    type_text(&mut app, "sonnet");
     app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE)); // Binary override
     app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE)); // Include schema
     app.handle_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
@@ -1194,6 +1197,15 @@ async fn settings_shortcuts_default_off_and_persistence() {
     assert_eq!(app.data.settings.ai.timeout_seconds, 60);
     assert_eq!(app.data.settings.ai.extra_instructions, "Prefer CTEs");
     assert_eq!(
+        app.data
+            .settings
+            .ai
+            .tool_models
+            .get("claude")
+            .map(String::as_str),
+        Some("sonnet")
+    );
+    assert_eq!(
         app.data.settings.preferred_ai_tool.as_deref(),
         Some("claude")
     );
@@ -1204,6 +1216,15 @@ async fn settings_shortcuts_default_off_and_persistence() {
     assert_eq!(loaded.settings.ai.schema_max_chars, 5000);
     assert_eq!(loaded.settings.ai.timeout_seconds, 60);
     assert_eq!(loaded.settings.preferred_ai_tool.as_deref(), Some("claude"));
+    assert_eq!(
+        loaded
+            .settings
+            .ai
+            .tool_models
+            .get("claude")
+            .map(String::as_str),
+        Some("sonnet")
+    );
     assert_eq!(loaded.settings.data_page_size, 200);
 
     // Header reflects enabled state, toolbar offers AI again, and new data

@@ -487,9 +487,9 @@ impl TextEditor {
         let mut out = String::new();
         let first: Vec<char> = self.lines[start.row].chars().collect();
         out.extend(&first[start.col.min(first.len())..]);
-        for row in start.row + 1..end.row {
+        for line in self.lines.iter().take(end.row).skip(start.row + 1) {
             out.push('\n');
-            out.push_str(&self.lines[row]);
+            out.push_str(line);
         }
         out.push('\n');
         let last: Vec<char> = self.lines[end.row].chars().collect();
