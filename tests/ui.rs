@@ -907,7 +907,8 @@ async fn ai_use_sql_inserts_undoably_and_missing_tool_is_safe() {
     // Ask with an empty prompt warns without spawning.
     app.ai.tools = vec![pgrs::ai::ToolInfo {
         kind: pgrs::ai::ToolKind::Opencode,
-        path: Some("/bin/true".into()),
+        // The test binary itself is a portable executable placeholder.
+        path: Some(std::env::current_exe().unwrap()),
     }];
     app.ai.prompt.clear();
     app.run_ai(AiAction::Ask);
@@ -1286,7 +1287,11 @@ async fn settings_prompt_privacy_switches_are_enforced_in_the_ui() {
     app.editor.replace_all("SELECT * FROM users;");
     app.data.settings.ai.tool_paths.insert(
         "opencode".into(),
-        "/bin/true".into(), // executable placeholder; no request should be spawned below
+        // Portable executable placeholder; no request should be spawned below.
+        std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
     );
     app.ai.tools = app.detect_ai_tools();
     app.ai.selected = 0;
