@@ -1730,8 +1730,16 @@ mod tests {
         assert!(!ghost.exists());
         edit.path.set(&ghost_str);
         let plan = edit.validate(std::slice::from_ref(&cfg)).unwrap();
-        assert_eq!(plan.create_sqlite.as_deref(), Some(ghost.as_path()));
-        assert_eq!(plan.config.path, ghost_str);
+        // The parent is canonicalized (on macOS /var is a symlink to
+        // /private/var), so compare against the canonical parent join.
+        let expected_ghost = std::fs::canonicalize(dir.path())
+            .unwrap()
+            .join("brand-new.db");
+        assert_eq!(
+            plan.create_sqlite.as_deref(),
+            Some(expected_ghost.as_path())
+        );
+        assert_eq!(plan.config.path, expected_ghost.to_string_lossy());
         assert!(!ghost.exists(), "validation must never create the file");
         // A missing parent folder is rejected with a clear message.
         edit.path.set(
