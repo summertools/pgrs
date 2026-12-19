@@ -518,6 +518,14 @@ fn draw_results(
                     }
                 };
             }
+            if outcome.error.is_some() {
+                // Earlier statements in the script succeeded; surface the
+                // partial failure in the title as well as the footer.
+                title_spans.push(Span::styled(
+                    "· error ",
+                    Style::default().fg(C_AMBER).add_modifier(bold()),
+                ));
+            }
         } else if outcome.error.is_some() {
             title_spans.push(Span::styled(
                 "· failed ",
@@ -576,11 +584,12 @@ fn draw_results_inner(buf: &mut Buffer, app: &mut App, inner: Rect, hits: &mut V
         };
         if let Some(msg) = err_msg {
             fill_spaces(buf, inner, Style::default().bg(C_ERROR_BG));
-            let lines = vec![
-                msg,
-                "Press F2 and choose Fix to ask the AI assistant for a corrected query."
-                    .to_string(),
-            ];
+            let guidance = if app.ai_enabled() {
+                "Press F2 and choose Fix to ask the AI assistant for a corrected query, or edit the SQL and press F5."
+            } else {
+                "Edit the SQL in the editor above and press F5 to run again. Ctrl+P lists every command."
+            };
+            let lines = vec![msg, guidance.to_string()];
             empty_state(buf, inner, "✕", C_RED, "Query failed", &lines, "");
         } else {
             empty_state(

@@ -4,18 +4,18 @@
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use super::{
-    C_ACCENT, C_AMBER, C_BORDER, C_DARK, C_ERROR_BG, C_FAINT, C_MUTED, C_PANEL, C_PURPLE, C_RED,
-    C_SELECT, C_SURFACE, C_SURFACE_HI, C_TEXT, Painter, bold, draw_input, fill_spaces, panel_block,
-    pill, put, put_raw, set_bg, spinner,
+    C_ACCENT, C_AMBER, C_BORDER, C_CYAN, C_DARK, C_EDITOR_LINE, C_ERROR_BG, C_FAINT, C_MUTED,
+    C_PANEL, C_PURPLE, C_RED, C_SELECT, C_SURFACE, C_SURFACE_HI, C_TEXT, Painter, bold, draw_input,
+    fill_spaces, panel_block, pill, put, put_raw, set_bg, spinner,
 };
 use crate::ai::AiAction;
 use crate::app::{App, Focus, Hit, HitZone, LayoutInfo};
-use crate::text::wrap_text;
+use crate::text::{char_width, display_width, wrap_text};
 
 const INPUT_BG: Color = Color::Rgb(7, 11, 18);
 
@@ -209,27 +209,34 @@ pub fn draw_ai(
                 }
                 if text_rect.width > 0 && text_rect.height > 0 {
                     let any_tool = app.ai.tools.iter().any(|t| t.available());
-                    let placeholder = if !any_tool {
-                        "No local AI CLI found on PATH.\n\nInstall opencode, Claude Code (claude), or Codex CLI (codex), sign in to it in your terminal, then press F2 to refresh.\n\npgrs never sends your database passwords to an AI tool."
-                            .to_string()
-                    } else if app.ai.running && app.ai.output.is_empty() {
-                        format!(
-                            "{} Thinking with {}…\n\nOnly the engine name, schema summary, current SQL, and your question/error are sent to the local CLI.",
-                            spinner(app),
-                            tool_name
-                        )
-                    } else if app.ai.output.is_empty() {
-                        "Ask a question about your database, or run Explain / Optimize / Fix on the current SQL.\n\n• The prompt includes the schema, current SQL, and the last error.\n• Passwords and row data are never included.\n• Use Insert SQL to drop an AI code block into the editor.".to_string()
+                    let have_output = !app.ai.output.is_empty();
+                    let width = text_rect.width as usize;
+                    let lines: Vec<Line<'static>> = if have_output {
+                        ai_output_lines(&app.ai.output, width)
                     } else {
-                        app.ai.output.clone()
+                        let placeholder = if !any_tool {
+                            "No local AI CLI found on PATH.\n\nInstall opencode, Claude Code (claude), or Codex CLI (codex), sign in to it in your terminal, then press F2 to refresh.\n\npgrs never sends your database passwords to an AI tool."
+                                .to_string()
+                        } else if app.ai.running {
+                            format!(
+                                "{} Thinking with {}…\n\nOnly the engine name, schema summary, current SQL, and your question/error are sent to the local CLI.",
+                                spinner(app),
+                                tool_name
+                            )
+                        } else {
+                            "Ask a question about your database, or run Explain / Optimize / Fix on the current SQL.\n\n• The prompt includes the schema, current SQL, and the last error.\n• Passwords and row data are never included.\n• Use Insert SQL to drop an AI code block into the editor.".to_string()
+                        };
+                        wrap_text(&placeholder, width)
+                            .into_iter()
+                            .map(|line| {
+                                Line::from(Span::styled(
+                                    line,
+                                    Style::default().fg(C_MUTED).bg(C_PANEL),
+                                ))
+                            })
+                            .collect()
                     };
-                    let shown = if app.ai.output.is_empty() {
-                        placeholder.as_str()
-                    } else {
-                        app.ai.output.as_str()
-                    };
-                    let total = wrap_text(shown, text_rect.width as usize).len();
-                    let total = total.max(1);
+                    let total = lines.len().max(1);
                     let max_scroll = total.saturating_sub(text_rect.height as usize);
                     app.ai.max_scroll = max_scroll;
                     app.ai.output_width = text_rect.width;
@@ -239,23 +246,14 @@ pub fn draw_ai(
                         app.ai.scroll = app.ai.scroll.min(max_scroll);
                     }
                     let scroll = app.ai.scroll.min(u16::MAX as usize) as u16;
-                    let text_fg = if app.ai.output.is_empty() && !app.ai.running {
-                        C_MUTED
-                    } else {
-                        C_TEXT
-                    };
-                    let wrapped: Vec<Line<'static>> = wrap_text(shown, text_rect.width as usize)
-                        .into_iter()
-                        .map(Line::from)
-                        .collect();
-                    let para = Paragraph::new(wrapped)
-                        .style(Style::default().fg(text_fg).bg(C_PANEL))
+                    let para = Paragraph::new(lines)
+                        .style(Style::default().fg(C_TEXT).bg(C_PANEL))
                         .scroll((scroll, 0));
                     buf.set_style(text_rect, Style::default().bg(C_PANEL));
                     render_paragraph(buf, para, text_rect);
                     // scrollbar thumb
                     if max_scroll > 0 && output_h >= 3 {
-                        let track_h = output_h - 2;
+                        let track_h = output_h.saturating_sub(1);
                         let thumb_pos = (app.ai.scroll.min(max_scroll) * (track_h as usize)
                             / max_scroll) as u16;
                         let sx = output_rect.right().saturating_sub(1);
@@ -382,4 +380,353 @@ pub fn draw_ai(
 fn render_paragraph(buf: &mut Buffer, para: Paragraph<'_>, rect: Rect) {
     use ratatui::widgets::Widget;
     Widget::render(para, rect, buf);
+}
+
+// ---------------------------------------------------------------------------
+// Lightweight Markdown-ish rendering for AI replies
+// ---------------------------------------------------------------------------
+
+type StyledChar = (char, Style);
+
+/// Parse inline `**bold**` and `` `code` `` markers into styled characters.
+/// Unterminated markers simply style the remainder of the line.
+fn inline_chars(text: &str, base: Style) -> Vec<StyledChar> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::with_capacity(chars.len());
+    let mut i = 0usize;
+    let mut is_bold = false;
+    let mut is_code = false;
+    while i < chars.len() {
+        if !is_code && chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            is_bold = !is_bold;
+            i += 2;
+            continue;
+        }
+        if !is_bold && chars[i] == '`' {
+            is_code = !is_code;
+            i += 1;
+            continue;
+        }
+        let mut st = base;
+        if is_bold {
+            st = st.fg(C_TEXT).add_modifier(bold());
+        }
+        if is_code {
+            st = st.fg(C_CYAN).bg(C_SURFACE_HI);
+        }
+        out.push((chars[i], st));
+        i += 1;
+    }
+    out
+}
+
+fn spans_from_chars(chars: &[StyledChar]) -> Vec<Span<'static>> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut run = String::new();
+    let mut run_style: Option<Style> = None;
+    for (ch, style) in chars {
+        if run_style != Some(*style) {
+            if let Some(prev) = run_style.take()
+                && !run.is_empty()
+            {
+                spans.push(Span::styled(std::mem::take(&mut run), prev));
+            }
+            run_style = Some(*style);
+        }
+        run.push(*ch);
+    }
+    if let Some(prev) = run_style
+        && !run.is_empty()
+    {
+        spans.push(Span::styled(run, prev));
+    }
+    spans
+}
+
+/// Word-wrap styled characters without dropping their per-character styles.
+/// Hard-breaks words that are wider than a whole line.
+fn wrap_styled(chars: &[StyledChar], width: usize, space_style: Style) -> Vec<Vec<StyledChar>> {
+    let width = width.max(4);
+    let mut lines: Vec<Vec<StyledChar>> = Vec::new();
+    let mut line: Vec<StyledChar> = Vec::new();
+    let mut line_w = 0usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        while i < chars.len() && chars[i].0.is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let start = i;
+        while i < chars.len() && !chars[i].0.is_whitespace() {
+            i += 1;
+        }
+        let word = &chars[start..i];
+        let word_w: usize = word.iter().map(|(c, _)| char_width(*c).max(1)).sum();
+        if line_w > 0 {
+            if line_w + 1 + word_w <= width {
+                line.push((' ', space_style));
+                line_w += 1;
+            } else {
+                lines.push(std::mem::take(&mut line));
+                line_w = 0;
+            }
+        }
+        if line_w + word_w <= width {
+            line.extend_from_slice(word);
+            line_w += word_w;
+        } else {
+            for (ch, st) in word {
+                let cw = char_width(*ch).max(1);
+                if line_w > 0 && line_w + cw > width {
+                    lines.push(std::mem::take(&mut line));
+                    line_w = 0;
+                }
+                line.push((*ch, *st));
+                line_w += cw;
+            }
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+/// Wrap a code line by cell width while preserving all leading spaces.
+fn wrap_code_line(line: &str, width: usize) -> Vec<String> {
+    let width = width.max(4);
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut w = 0usize;
+    for ch in line.chars() {
+        let cw = char_width(ch).max(1);
+        if w + cw > width && !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+            w = 0;
+        }
+        cur.push(ch);
+        w += cw;
+    }
+    out.push(cur);
+    out
+}
+
+fn push_prefixed(
+    out: &mut Vec<Line<'static>>,
+    chars: &[StyledChar],
+    width: usize,
+    first: (String, Style),
+    hang: (String, Style),
+    space_style: Style,
+) {
+    let prefix_w = display_width(&first.0).max(display_width(&hang.0));
+    let inner_w = width.saturating_sub(prefix_w).max(4);
+    let wrapped = wrap_styled(chars, inner_w, space_style);
+    if wrapped.is_empty() {
+        out.push(Line::from(Span::styled(first.0, first.1)));
+        return;
+    }
+    for (i, chunk) in wrapped.into_iter().enumerate() {
+        let (prefix, style) = if i == 0 {
+            (&first.0, first.1)
+        } else {
+            (&hang.0, hang.1)
+        };
+        let mut spans = Vec::with_capacity(chunk.len() + 1);
+        if !prefix.is_empty() {
+            spans.push(Span::styled(prefix.clone(), style));
+        }
+        spans.extend(spans_from_chars(&chunk));
+        out.push(Line::from(spans));
+    }
+}
+
+/// Split an ordered/unordered list marker from the start of `trimmed`.
+fn list_marker(trimmed: &str) -> Option<(String, &str)> {
+    for marker in ["- ", "* ", "+ ", "• "] {
+        if let Some(rest) = trimmed.strip_prefix(marker) {
+            return Some(("• ".to_string(), rest));
+        }
+    }
+    let digits = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits > 0 && digits <= 3 {
+        let rest = &trimmed[digits..];
+        if let Some(after) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
+            return Some((format!("{}. ", &trimmed[..digits]), after));
+        }
+    }
+    None
+}
+
+/// Render an AI reply into styled terminal lines: headings, bullets, quotes,
+/// inline code/bold and fenced code blocks (with a panel background).
+fn ai_output_lines(text: &str, width: usize) -> Vec<Line<'static>> {
+    let width = width.max(8);
+    let base = Style::default().fg(C_TEXT).bg(C_PANEL);
+    let space = Style::default().bg(C_PANEL);
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut in_code = false;
+    for raw in text.split('\n') {
+        let raw = raw.trim_end_matches('\r');
+        let trimmed = raw.trim_start();
+        if trimmed.starts_with("```") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            let inner_w = width.saturating_sub(2).max(4);
+            for part in wrap_code_line(raw, inner_w) {
+                let pad = inner_w.saturating_sub(display_width(&part));
+                let body = format!("▏ {part}{}", " ".repeat(pad));
+                out.push(Line::from(Span::styled(
+                    body,
+                    Style::default()
+                        .fg(Color::Rgb(219, 234, 254))
+                        .bg(C_EDITOR_LINE),
+                )));
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            out.push(Line::from(""));
+            continue;
+        }
+        // Headings: "# Title" → accent bar + bold accent text.
+        let hashes = trimmed.chars().take_while(|c| *c == '#').count();
+        if hashes > 0 && hashes <= 6 {
+            let rest = &trimmed[hashes..];
+            if rest.is_empty() || rest.starts_with(' ') {
+                let rest = rest.trim_start();
+                let head_style = Style::default()
+                    .fg(C_ACCENT)
+                    .bg(C_PANEL)
+                    .add_modifier(bold());
+                let chars = inline_chars(rest, head_style);
+                let bar = Style::default()
+                    .fg(C_ACCENT)
+                    .bg(C_PANEL)
+                    .add_modifier(bold());
+                push_prefixed(
+                    &mut out,
+                    &chars,
+                    width,
+                    ("▎ ".to_string(), bar),
+                    ("  ".to_string(), space),
+                    space,
+                );
+                continue;
+            }
+        }
+        // Block quotes: "> text" → vertical bar + muted italic text.
+        if let Some(rest) = trimmed.strip_prefix("> ") {
+            let quote_style = Style::default()
+                .fg(C_MUTED)
+                .bg(C_PANEL)
+                .add_modifier(Modifier::ITALIC);
+            let chars = inline_chars(rest, quote_style);
+            let bar = Style::default().fg(C_ACCENT).bg(C_PANEL);
+            push_prefixed(
+                &mut out,
+                &chars,
+                width,
+                ("▏ ".to_string(), bar),
+                ("▏ ".to_string(), bar),
+                space,
+            );
+            continue;
+        }
+        // Bullets and numbered lists keep their indentation.
+        if let Some((marker, rest)) = list_marker(trimmed) {
+            let indent_w = display_width(&raw[..raw.len() - trimmed.len()]).min(8);
+            let indent = " ".repeat(indent_w);
+            let first = format!("{indent}{marker}");
+            let hang = " ".repeat(display_width(&first));
+            let mark_style = Style::default()
+                .fg(C_ACCENT)
+                .bg(C_PANEL)
+                .add_modifier(bold());
+            let chars = inline_chars(rest, base);
+            push_prefixed(
+                &mut out,
+                &chars,
+                width,
+                (first, mark_style),
+                (hang, space),
+                space,
+            );
+            continue;
+        }
+        let chars = inline_chars(raw.trim_end(), base);
+        push_prefixed(
+            &mut out,
+            &chars,
+            width,
+            (String::new(), base),
+            (String::new(), base),
+            space,
+        );
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line_text(line: &Line<'_>) -> String {
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn ai_output_lines_render_headings_lists_and_code_blocks() {
+        let lines = ai_output_lines(
+            "## Title\n\n- one **two**\n- `code`\n\n```sql\nSELECT 1;\n```",
+            30,
+        );
+        let texts: Vec<String> = lines.iter().map(line_text).collect();
+        assert!(texts.iter().any(|t| t == "▎ Title"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "• one two"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "• code"), "{texts:?}");
+        assert!(
+            texts
+                .iter()
+                .all(|t| !t.contains("```") && !t.contains("**") && !t.contains('`')),
+            "{texts:?}"
+        );
+        let code = lines
+            .iter()
+            .find(|l| line_text(l).contains("SELECT 1;"))
+            .unwrap();
+        assert_eq!(code.spans[0].style.bg, Some(C_EDITOR_LINE));
+        assert!(line_text(code).starts_with("▏ SELECT 1;"));
+
+        // Word wrapping keeps every line inside the requested width.
+        let wrapped = ai_output_lines("alpha beta gamma delta epsilon", 12);
+        assert!(wrapped.len() >= 2, "{wrapped:?}");
+        for line in &wrapped {
+            let txt = line_text(line);
+            assert!(display_width(&txt) <= 12, "{txt}");
+        }
+    }
+
+    #[test]
+    fn ai_output_lines_wrap_quotes_and_long_code_lines() {
+        let lines = ai_output_lines("> quoted text\n\n```\n0123456789abcdef\n```", 10);
+        let texts: Vec<String> = lines.iter().map(line_text).collect();
+        assert!(texts.iter().any(|t| t == "▏ quoted"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "▏ text"), "{texts:?}");
+        assert!(
+            texts.iter().any(|t| t.starts_with("▏ 01234567")),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.starts_with("▏ 89abcdef")),
+            "{texts:?}"
+        );
+        for line in &lines {
+            assert!(display_width(&line_text(line)) <= 10, "{}", line_text(line));
+        }
+    }
 }

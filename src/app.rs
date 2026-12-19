@@ -1481,6 +1481,9 @@ impl App {
         if self.cell_edit.is_some() {
             self.cancel_cell_edit();
         }
+        if self.focus == Focus::DataFilter {
+            self.cancel_filter_edit();
+        }
         self.nav = tab;
         self.focus = match tab {
             NavTab::Query => Focus::Editor,
@@ -1492,6 +1495,9 @@ impl App {
     pub fn toggle_sidebar_focus(&mut self) {
         if self.cell_edit.is_some() {
             self.cancel_cell_edit();
+        }
+        if self.focus == Focus::DataFilter {
+            self.cancel_filter_edit();
         }
         if self.focus == Focus::Sidebar {
             self.leave_sidebar();
@@ -4786,17 +4792,21 @@ impl App {
         let mut close = false;
         let mut load: Option<String> = None;
         if let Some(Overlay::History(h)) = self.overlay.as_mut() {
-            let len = h.items.len() as isize;
+            let len = h.filtered.len() as isize;
             match key.code {
                 KeyCode::Esc => close = true,
                 KeyCode::Enter => load = h.selected_item().map(|e| e.sql.clone()),
-                KeyCode::Up | KeyCode::Char('k') => h.move_selection(-1, 10),
-                KeyCode::Down | KeyCode::Char('j') => h.move_selection(1, 10),
+                KeyCode::Up => h.move_selection(-1, 10),
+                KeyCode::Down => h.move_selection(1, 10),
                 KeyCode::PageUp => h.move_selection(-8, 10),
                 KeyCode::PageDown => h.move_selection(8, 10),
                 KeyCode::Home => h.move_selection(-len, 10),
                 KeyCode::End => h.move_selection(len, 10),
-                _ => {}
+                _ => {
+                    if h.filter.handle_edit_key(&key) {
+                        h.refresh();
+                    }
+                }
             }
         }
         if close {
@@ -4980,10 +4990,10 @@ impl App {
             }
             Hit::HistoryItem(idx) => {
                 let sql = if let Some(Overlay::History(h)) = self.overlay.as_mut() {
-                    if idx < h.items.len() {
+                    if idx < h.filtered.len() {
                         h.selected = idx;
                         if double {
-                            Some(h.items[idx].sql.clone())
+                            h.entry_at_filtered(idx).map(|e| e.sql.clone())
                         } else {
                             None
                         }
@@ -5392,6 +5402,11 @@ impl App {
             // Clicking anywhere outside the edit bar is an explicit cancel of
             // the unsaved draft (never an implicit write).
             self.cancel_cell_edit();
+        }
+        if self.focus == Focus::DataFilter && !matches!(hit, Hit::DataFilterField) {
+            // Leaving the filter field discards an unapplied draft so the
+            // toolbar never shows text that is not actually filtering rows.
+            self.cancel_filter_edit();
         }
         match hit {
             Hit::CellEditSave => self.commit_cell_edit(),

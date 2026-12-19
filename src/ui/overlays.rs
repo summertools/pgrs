@@ -718,8 +718,8 @@ fn draw_palette(
     hits: &mut Vec<HitZone>,
     layout: &mut LayoutInfo,
 ) {
-    let w = area.width.saturating_sub(4).clamp(44, 68);
-    let h = area.height.saturating_sub(4).clamp(11, 19);
+    let w = area.width.saturating_sub(4).clamp(44, 76);
+    let h = area.height.saturating_sub(4).clamp(11, 21);
     let rect = centered_rect(area, w, h);
     layout.modal = Some(rect);
     let block = modal_block(
@@ -822,24 +822,37 @@ fn draw_palette(
                     let bg = if selected { C_SELECT_BRIGHT } else { C_SURFACE };
                     let row = Rect::new(inner.x, ry, inner.width, 1);
                     fill_spaces(buf, row, Style::default().bg(bg));
-                    let cat = format!(" {} ", item.category.to_uppercase());
+                    if selected {
+                        put_raw(
+                            buf,
+                            inner.x,
+                            ry,
+                            1,
+                            "▌",
+                            Style::default().fg(C_ACCENT).bg(bg).add_modifier(bold()),
+                        );
+                    }
+                    // Category column: 11 content cells + gap, so
+                    // "CONNECTIONS" never gets truncated with an ellipsis.
+                    let cat = item.category.to_uppercase();
                     put_raw(
                         buf,
-                        inner.x,
+                        inner.x + 2,
                         ry,
-                        13,
-                        &fit(&cat, 12),
+                        12,
+                        &fit(&cat, 11),
                         Style::default()
                             .fg(if selected { C_CYAN } else { C_FAINT })
-                            .bg(bg),
+                            .bg(bg)
+                            .add_modifier(if selected { bold() } else { Modifier::empty() }),
                     );
-                    let hint = fit(&item.hint, 24);
+                    let hint = fit(&item.hint, 30);
                     let hint_w = display_width(&hint) as u16;
-                    let show_hint = hint_w > 0 && w > 28 + hint_w;
-                    let label_x = inner.x + 13;
+                    let show_hint = hint_w > 0 && inner.width > 44 + hint_w;
+                    let label_x = inner.x + 14;
                     let label_w = inner
                         .width
-                        .saturating_sub(14 + if show_hint { hint_w + 1 } else { 0 });
+                        .saturating_sub(15 + if show_hint { hint_w + 1 } else { 0 });
                     put(
                         buf,
                         label_x,
@@ -869,11 +882,16 @@ fn draw_palette(
                     });
                 }
             }
+            let footer = format!(
+                "{} of {} · ↑↓ navigate · Enter run · Esc close · type to filter",
+                len,
+                p.items.len()
+            );
             put_centered(
                 buf,
                 Rect::new(inner.x, footer_y, inner.width, 1),
                 footer_y,
-                "↑↓ navigate · Enter run · Esc close · type to filter",
+                &footer,
                 Style::default().fg(C_FAINT).bg(C_SURFACE),
             );
         }),
@@ -940,6 +958,10 @@ fn help_lines() -> Vec<Line<'static>> {
         item(
             "Ctrl+Q / Ctrl+C",
             "Quit (asks first if a query, AI call or backup is running)",
+        ),
+        item(
+            "Ctrl+P → Query history",
+            "Search past queries (SQL, connection, summary); Enter loads one into the editor",
         ),
         Line::from(""),
         section("SQL EDITOR"),
@@ -1461,13 +1483,13 @@ fn draw_history(
     hits: &mut Vec<HitZone>,
     layout: &mut LayoutInfo,
 ) {
-    let w = area.width.saturating_sub(4).clamp(46, 80);
-    let h = area.height.saturating_sub(4).clamp(11, 20);
+    let w = area.width.saturating_sub(4).clamp(46, 82);
+    let h = area.height.saturating_sub(4).clamp(12, 22);
     let rect = centered_rect(area, w, h);
     layout.modal = Some(rect);
-    let count = match app.overlay.as_ref() {
-        Some(Overlay::History(h)) => h.items.len(),
-        _ => 0,
+    let (stored, visible) = match app.overlay.as_ref() {
+        Some(Overlay::History(h)) => (h.items.len(), h.filtered.len()),
+        _ => (0, 0),
     };
     let block = modal_block(
         Line::from(vec![
@@ -1476,7 +1498,7 @@ fn draw_history(
                 Style::default().fg(C_ACCENT).add_modifier(bold()),
             ),
             Span::styled(
-                format!("· {count} saved · newest first "),
+                format!("· {visible} of {stored} · newest first "),
                 Style::default().fg(C_FAINT),
             ),
         ]),
@@ -1493,7 +1515,7 @@ fn draw_history(
         rect,
     );
     frame.render_widget(block, rect);
-    if inner.width < 20 || inner.height < 4 {
+    if inner.width < 20 || inner.height < 6 {
         return;
     }
     frame.render_widget(
@@ -1501,99 +1523,151 @@ fn draw_history(
             let Some(Overlay::History(hist)) = app.overlay.as_mut() else {
                 return;
             };
-            let len = hist.items.len();
-            if len == 0 {
-                put_centered(
-                    buf,
-                    inner,
-                    inner.y + inner.height / 2,
-                    "No queries yet — run something with F5.",
-                    Style::default().fg(C_FAINT).bg(C_SURFACE),
-                );
+            // Search row: typing narrows the list; arrows still navigate.
+            let search_y = inner.y;
+            put_raw(
+                buf,
+                inner.x + 1,
+                search_y,
+                1,
+                "›",
+                Style::default()
+                    .fg(C_ACCENT)
+                    .bg(C_SURFACE)
+                    .add_modifier(bold()),
+            );
+            let search_rect = Rect::new(inner.x + 3, search_y, inner.width.saturating_sub(4), 1);
+            draw_input(
+                buf,
+                search_rect,
+                &hist.filter,
+                true,
+                "Filter history — SQL, connection, summary…",
+                C_TEXT,
+                INPUT_BG,
+            );
+            let divider_y = search_y + 1;
+            put_raw(
+                buf,
+                inner.x,
+                divider_y,
+                inner.width,
+                &"─".repeat(inner.width as usize),
+                Style::default().fg(C_BORDER).bg(C_SURFACE),
+            );
+            let list_y = search_y + 2;
+            let footer_y = inner.bottom().saturating_sub(1);
+            let list_h = footer_y.saturating_sub(list_y) as usize;
+            if list_h == 0 {
                 return;
             }
-            let list_h = inner.height.saturating_sub(1) as usize;
-            let sel = hist.selected.min(len - 1);
-            if sel < hist.scroll {
-                hist.scroll = sel;
-            }
-            if sel >= hist.scroll + list_h {
-                hist.scroll = sel + 1 - list_h;
-            }
-            hist.scroll = hist.scroll.min(len.saturating_sub(list_h));
-            let scroll = hist.scroll;
-            for r in 0..list_h {
-                let idx = scroll + r;
-                if idx >= len {
-                    break;
+            let len = hist.filtered.len();
+            if len == 0 {
+                let msg = if hist.items.is_empty() {
+                    "No queries yet — run something with F5."
+                } else {
+                    "No history entries match this filter."
+                };
+                put_centered(
+                    buf,
+                    Rect::new(inner.x, list_y, inner.width, list_h as u16),
+                    list_y + (list_h as u16) / 2,
+                    msg,
+                    Style::default().fg(C_FAINT).bg(C_SURFACE),
+                );
+            } else {
+                let sel = hist.selected.min(len - 1);
+                if sel < hist.scroll {
+                    hist.scroll = sel;
                 }
-                let entry = &hist.items[idx];
-                let y = inner.y + r as u16;
-                let selected = idx == sel;
-                let bg = if selected { C_SELECT_BRIGHT } else { C_SURFACE };
-                let row = Rect::new(inner.x, y, inner.width, 1);
-                fill_spaces(buf, row, Style::default().bg(bg));
-                let time = crate::backup::format_local_ts(entry.ts, "%m-%d %H:%M");
-                put_raw(
-                    buf,
-                    inner.x + 1,
-                    y,
-                    11,
-                    &time,
-                    Style::default().fg(C_FAINT).bg(bg),
-                );
-                put_raw(
-                    buf,
-                    inner.x + 12,
-                    y,
-                    1,
-                    if entry.ok { "✓" } else { "✕" },
-                    Style::default()
-                        .fg(if entry.ok { C_GREEN } else { C_RED })
-                        .bg(bg)
-                        .add_modifier(bold()),
-                );
-                put_raw(
-                    buf,
-                    inner.x + 14,
-                    y,
-                    6,
-                    entry.kind.short(),
-                    Style::default().fg(C_PURPLE).bg(bg),
-                );
-                let conn = fit(&entry.connection, 12);
-                let conn_w = display_width(&conn) as u16;
-                put_raw(
-                    buf,
-                    inner.x + 21,
-                    y,
-                    conn_w,
-                    &conn,
-                    Style::default().fg(C_MUTED).bg(bg),
-                );
-                let sql_x = 22 + conn_w;
-                let sql_w = inner.width.saturating_sub(sql_x + 1);
-                put(
-                    buf,
-                    inner.x + sql_x,
-                    y,
-                    sql_w,
-                    &crate::sql::compact_preview(&entry.sql, 160),
-                    Style::default()
-                        .fg(if selected { WHITE } else { C_TEXT })
-                        .bg(bg)
-                        .add_modifier(if selected { bold() } else { Modifier::empty() }),
-                );
-                hits.push(HitZone {
-                    rect: row,
-                    hit: Hit::HistoryItem(idx),
-                });
+                if sel >= hist.scroll + list_h {
+                    hist.scroll = sel + 1 - list_h;
+                }
+                hist.scroll = hist.scroll.min(len.saturating_sub(list_h));
+                let scroll = hist.scroll;
+                for r in 0..list_h {
+                    let fidx = scroll + r;
+                    if fidx >= len {
+                        break;
+                    }
+                    let entry = &hist.items[hist.filtered[fidx]];
+                    let y = list_y + r as u16;
+                    let selected = fidx == sel;
+                    let bg = if selected { C_SELECT_BRIGHT } else { C_SURFACE };
+                    let row = Rect::new(inner.x, y, inner.width, 1);
+                    fill_spaces(buf, row, Style::default().bg(bg));
+                    if selected {
+                        put_raw(
+                            buf,
+                            inner.x,
+                            y,
+                            1,
+                            "▌",
+                            Style::default().fg(C_ACCENT).bg(bg).add_modifier(bold()),
+                        );
+                    }
+                    let time = crate::backup::format_local_ts(entry.ts, "%m-%d %H:%M");
+                    put_raw(
+                        buf,
+                        inner.x + 1,
+                        y,
+                        11,
+                        &time,
+                        Style::default().fg(C_FAINT).bg(bg),
+                    );
+                    put_raw(
+                        buf,
+                        inner.x + 13,
+                        y,
+                        1,
+                        if entry.ok { "✓" } else { "✕" },
+                        Style::default()
+                            .fg(if entry.ok { C_GREEN } else { C_RED })
+                            .bg(bg)
+                            .add_modifier(bold()),
+                    );
+                    put_raw(
+                        buf,
+                        inner.x + 15,
+                        y,
+                        6,
+                        entry.kind.short(),
+                        Style::default().fg(C_PURPLE).bg(bg),
+                    );
+                    let conn = fit(&entry.connection, 13);
+                    let conn_w = display_width(&conn) as u16;
+                    put_raw(
+                        buf,
+                        inner.x + 22,
+                        y,
+                        conn_w,
+                        &conn,
+                        Style::default().fg(C_MUTED).bg(bg),
+                    );
+                    let sql_x = 23 + conn_w;
+                    let sql_w = inner.width.saturating_sub(sql_x + 1);
+                    put(
+                        buf,
+                        inner.x + sql_x,
+                        y,
+                        sql_w,
+                        &crate::sql::compact_preview(&entry.sql, 160),
+                        Style::default()
+                            .fg(if selected { WHITE } else { C_TEXT })
+                            .bg(bg)
+                            .add_modifier(if selected { bold() } else { Modifier::empty() }),
+                    );
+                    hits.push(HitZone {
+                        rect: row,
+                        hit: Hit::HistoryItem(fidx),
+                    });
+                }
             }
             put_centered(
                 buf,
-                Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
-                inner.bottom() - 1,
-                "history is stored inside the encrypted vault",
+                Rect::new(inner.x, footer_y, inner.width, 1),
+                footer_y,
+                "↑↓ select · Enter load · history is stored inside the encrypted vault",
                 Style::default().fg(C_FAINT).bg(C_SURFACE),
             );
         }),
@@ -2133,17 +2207,7 @@ fn draw_settings_form(
 }
 
 fn conn_label(field: ConnField) -> &'static str {
-    match field {
-        ConnField::Name => "NAME",
-        ConnField::Kind => "TYPE",
-        ConnField::Path => "SQLITE FILE",
-        ConnField::Host => "HOST",
-        ConnField::Port => "PORT",
-        ConnField::Database => "DATABASE",
-        ConnField::User => "USER",
-        ConnField::Password => "PASSWORD (vault encrypted)",
-        ConnField::Ssl => "SSL MODE",
-    }
+    field.label()
 }
 
 fn conn_placeholder(field: ConnField) -> &'static str {
@@ -2581,18 +2645,7 @@ fn draw_snippet_form(
 // ---------------------------------------------------------------------------
 
 fn backup_label(field: BackupField) -> &'static str {
-    match field {
-        BackupField::Name => "NAME",
-        BackupField::Connection => "CONNECTION",
-        BackupField::ScheduleKind => "SCHEDULE",
-        BackupField::Interval => "EVERY (MIN)",
-        BackupField::Hour => "HOUR (0-23)",
-        BackupField::Minute => "MINUTE (0-59)",
-        BackupField::Destination => "DESTINATION",
-        BackupField::Format => "FORMAT",
-        BackupField::Keep => "KEEP LAST",
-        BackupField::Enabled => "STATE",
-    }
+    field.label()
 }
 
 fn draw_backup_form(

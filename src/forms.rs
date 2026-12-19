@@ -347,6 +347,22 @@ pub enum ConnField {
     Ssl,
 }
 
+impl ConnField {
+    pub fn label(self) -> &'static str {
+        match self {
+            ConnField::Name => "NAME",
+            ConnField::Kind => "TYPE",
+            ConnField::Path => "SQLITE FILE",
+            ConnField::Host => "HOST",
+            ConnField::Port => "PORT",
+            ConnField::Database => "DATABASE",
+            ConnField::User => "USER",
+            ConnField::Password => "PASSWORD (vault encrypted)",
+            ConnField::Ssl => "SSL MODE",
+        }
+    }
+}
+
 pub struct ConnectionForm {
     pub editing_id: Option<String>,
     pub name: Input,
@@ -437,6 +453,16 @@ impl ConnectionForm {
     pub fn active_field(&self) -> ConnField {
         let fields = self.visible_fields();
         fields[self.active.min(fields.len().saturating_sub(1))]
+    }
+
+    /// `(0-based visible field index, visible field count)` for status displays.
+    pub fn active_position(&self) -> (usize, usize) {
+        let fields = self.visible_fields();
+        let pos = fields
+            .iter()
+            .position(|f| *f == self.active_field())
+            .unwrap_or(0);
+        (pos, fields.len())
     }
 
     pub fn cycle_field(&mut self, delta: isize) {
@@ -809,6 +835,23 @@ pub enum BackupField {
     Enabled,
 }
 
+impl BackupField {
+    pub fn label(self) -> &'static str {
+        match self {
+            BackupField::Name => "NAME",
+            BackupField::Connection => "CONNECTION",
+            BackupField::ScheduleKind => "SCHEDULE",
+            BackupField::Interval => "EVERY (MIN)",
+            BackupField::Hour => "HOUR (0-23)",
+            BackupField::Minute => "MINUTE (0-59)",
+            BackupField::Destination => "DESTINATION",
+            BackupField::Format => "FORMAT",
+            BackupField::Keep => "KEEP LAST",
+            BackupField::Enabled => "STATE",
+        }
+    }
+}
+
 pub struct BackupForm {
     pub editing_id: Option<String>,
     pub original: Option<BackupJob>,
@@ -973,6 +1016,16 @@ impl BackupForm {
     pub fn active_field(&self) -> BackupField {
         let fields = self.visible_fields();
         fields[self.active.min(fields.len().saturating_sub(1))]
+    }
+
+    /// `(0-based visible field index, visible field count)` for status displays.
+    pub fn active_position(&self) -> (usize, usize) {
+        let fields = self.visible_fields();
+        let pos = fields
+            .iter()
+            .position(|f| *f == self.active_field())
+            .unwrap_or(0);
+        (pos, fields.len())
     }
 
     pub fn cycle_field(&mut self, delta: isize) {
@@ -1280,6 +1333,16 @@ impl SettingsForm {
         fields[self.active.min(fields.len().saturating_sub(1))]
     }
 
+    /// `(0-based visible field index, visible field count)` for status displays.
+    pub fn active_position(&self) -> (usize, usize) {
+        let fields = self.visible_fields();
+        let pos = fields
+            .iter()
+            .position(|f| *f == self.active_field())
+            .unwrap_or(0);
+        (pos, fields.len())
+    }
+
     pub fn cycle_field(&mut self, delta: isize) {
         let len = self.visible_fields().len() as isize;
         if len > 0 {
@@ -1497,35 +1560,86 @@ impl Default for HelpState {
 
 pub struct HistoryModal {
     pub items: Vec<crate::vault::HistoryEntry>, // newest first
+    pub filter: Input,
+    /// Indices into `items` matching the filter, in display order.
+    pub filtered: Vec<usize>,
+    /// Index into `filtered`.
     pub selected: usize,
     pub scroll: usize,
 }
 
 impl HistoryModal {
     pub fn new(items: Vec<crate::vault::HistoryEntry>) -> Self {
-        Self {
+        let mut modal = Self {
             items,
+            filter: Input::new(false),
+            filtered: Vec::new(),
             selected: 0,
             scroll: 0,
-        }
+        };
+        modal.refresh();
+        modal
+    }
+
+    /// Recompute the visible entries from the filter text and reset selection.
+    pub fn refresh(&mut self) {
+        let query = self.filter.value.trim().to_lowercase();
+        let tokens: Vec<&str> = query.split_whitespace().collect();
+        self.filtered = self
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, entry)| {
+                if tokens.is_empty() {
+                    return Some(idx);
+                }
+                let status = if entry.ok {
+                    "ok success"
+                } else {
+                    "failed error"
+                };
+                let hay = format!(
+                    "{} {} {} {} {}",
+                    entry.sql.to_lowercase(),
+                    entry.connection.to_lowercase(),
+                    entry.kind.short().to_lowercase(),
+                    entry.summary.to_lowercase(),
+                    status
+                );
+                tokens.iter().all(|t| hay.contains(t)).then_some(idx)
+            })
+            .collect();
+        self.selected = 0;
+        self.scroll = 0;
     }
 
     pub fn move_selection(&mut self, delta: isize, visible: usize) {
-        if self.items.is_empty() {
+        let len = self.filtered.len();
+        if len == 0 {
+            self.selected = 0;
+            self.scroll = 0;
             return;
         }
-        let len = self.items.len() as isize;
-        self.selected = (self.selected as isize + delta).clamp(0, len - 1) as usize;
         let visible = visible.max(1);
+        let cur = self.selected.min(len - 1) as isize;
+        self.selected = (cur + delta).clamp(0, len as isize - 1) as usize;
         if self.selected < self.scroll {
             self.scroll = self.selected;
         } else if self.selected >= self.scroll + visible {
             self.scroll = self.selected + 1 - visible;
         }
+        self.scroll = self.scroll.min(len.saturating_sub(visible));
     }
 
     pub fn selected_item(&self) -> Option<&crate::vault::HistoryEntry> {
-        self.items.get(self.selected)
+        self.filtered
+            .get(self.selected)
+            .and_then(|idx| self.items.get(*idx))
+    }
+
+    /// Entry shown at filtered-list position `idx` (used for hit zones).
+    pub fn entry_at_filtered(&self, idx: usize) -> Option<&crate::vault::HistoryEntry> {
+        self.filtered.get(idx).and_then(|pos| self.items.get(*pos))
     }
 }
 
@@ -1665,6 +1779,50 @@ pub fn job_menu(job: &BackupJob, running: bool) -> Vec<ContextItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_modal_filters_and_tracks_visible_selection() {
+        let entry = |sql: &str, conn: &str, ok: bool, summary: &str| crate::vault::HistoryEntry {
+            ts: 0,
+            sql: sql.into(),
+            connection: conn.into(),
+            kind: DbKind::Sqlite,
+            ok,
+            elapsed_ms: 1,
+            rows: None,
+            summary: summary.into(),
+        };
+        let mut m = HistoryModal::new(vec![
+            entry("SELECT * FROM orders", "Demo", true, "3 rows"),
+            entry("SELECT * FROM users", "Demo", true, "2 rows"),
+            entry("SELECT * FROM missing", "Prod", false, "no such table"),
+        ]);
+        assert_eq!(m.filtered, vec![0, 1, 2]);
+        m.filter.insert_str("orders");
+        m.refresh();
+        assert_eq!(m.filtered, vec![0]);
+        assert_eq!(m.selected_item().unwrap().sql, "SELECT * FROM orders");
+        m.filter.set("failed");
+        m.refresh();
+        assert_eq!(m.filtered, vec![2]);
+        assert_eq!(m.entry_at_filtered(0).unwrap().connection, "Prod");
+        m.filter.set("demo 2 rows");
+        m.refresh();
+        assert_eq!(m.filtered, vec![1]);
+        m.filter.set("zzz");
+        m.refresh();
+        assert!(m.filtered.is_empty());
+        m.move_selection(1, 10);
+        assert_eq!(m.selected, 0);
+        assert!(m.selected_item().is_none());
+        // Clearing the filter restores newest-first order and clamps scrolling.
+        m.filter.set("");
+        m.refresh();
+        assert_eq!(m.filtered, vec![0, 1, 2]);
+        m.move_selection(2, 2);
+        assert_eq!(m.selected, 2);
+        assert_eq!(m.scroll, 1);
+    }
 
     #[test]
     fn palette_filters_with_tokens_and_scores() {

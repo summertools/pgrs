@@ -1830,3 +1830,445 @@ async fn inline_cell_editing_mouse_context_menu_and_readonly_guards() {
     assert!(app.cell_edit.is_none());
     assert_eq!(app.pending_cell_updates, 0);
 }
+
+// ---------------------------------------------------------------------------
+// Interface polish: status context, grid indicators, backdrop dim, history
+// search, AI markdown rendering and data-browser affordances
+// ---------------------------------------------------------------------------
+
+fn last_status_line(terminal: &Terminal<TestBackend>) -> String {
+    screen_text(terminal)
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+#[tokio::test]
+async fn polish_sidebar_counts_status_hints_palette_and_backdrop_dim() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _rx, _conn) = test_app(dir.path()).await;
+
+    // Sidebar tabs show counts and table rows show their column count.
+    let term = render(&mut app, 100, 30);
+    let text = screen_text(&term);
+    assert!(text.contains("Objects 4"), "{text}");
+    assert!(text.contains("Saved 1"), "{text}");
+    let users_row = text
+        .lines()
+        .find(|line| line.contains("▦ users"))
+        .expect("users row visible");
+    assert!(users_row.contains("6"), "{users_row}");
+
+    // Status hints only draw complete key/label pairs (no clipped ellipsis).
+    let status = last_status_line(&term);
+    assert!(
+        status.contains("F5") && status.contains("Ctrl+P"),
+        "{status}"
+    );
+    assert!(!status.contains('…'), "{status}");
+    assert!(status.contains("Ln 1, Col 1"), "{status}");
+
+    // Multi-line count and selection size appear in the right-hand context.
+    app.editor.replace_all("SELECT 1;\nSELECT 2;");
+    let term = render(&mut app, 100, 30);
+    assert!(last_status_line(&term).contains("Ln 1, Col 1 · 2 lines"));
+    app.focus = Focus::Editor;
+    app.handle_key(key(KeyCode::Right, KeyModifiers::SHIFT));
+    app.handle_key(key(KeyCode::Right, KeyModifiers::SHIFT));
+    let term = render(&mut app, 100, 30);
+    let status = last_status_line(&term);
+    assert!(status.contains("Sel 2"), "{status}");
+    app.editor.replace_all("");
+
+    // Command palette: full category names, selected-row accent bar, match
+    // count in footer and status context, plus a dimmed workspace backdrop.
+    app.open_palette();
+    let term = render(&mut app, 100, 30);
+    let text = screen_text(&term);
+    assert!(text.contains("CONNECTIONS"), "{text}");
+    assert!(!text.contains("CONNECTION…"), "{text}");
+    assert!(text.contains('▌'), "{text}");
+    let (matched, total) = match app.overlay.as_ref() {
+        Some(Overlay::Palette(p)) => (p.filtered.len(), p.items.len()),
+        _ => panic!("palette should be open"),
+    };
+    assert!(
+        text.contains(&format!("{matched} of {total} ·")),
+        "footer should show the match count: {text}"
+    );
+    let status = last_status_line(&term);
+    assert!(
+        status.contains(&format!("{matched} of {total} matches")),
+        "{status}"
+    );
+    let modal = app.layout.modal.expect("palette modal rect");
+    {
+        let buf = term.backend().buffer();
+        // Outside the modal the header chip is dimmed (no longer its vivid accent).
+        let outside = buf.cell((0, 0)).unwrap();
+        assert_ne!(
+            outside.bg,
+            pgrs::ui::C_ACCENT_STRONG,
+            "backdrop must be dimmed"
+        );
+        // Inside the modal and along the status bar colours stay untouched.
+        let inside = buf.cell((modal.x + 2, modal.bottom() - 2)).unwrap();
+        assert_eq!(inside.bg, pgrs::ui::C_SURFACE);
+        let status_cell = buf.cell((0, 29)).unwrap();
+        assert_eq!(status_cell.bg, pgrs::ui::C_SURFACE);
+    }
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.overlay.is_none());
+}
+
+#[tokio::test]
+async fn grid_overflow_indicators_scrollbar_and_row_highlight_render() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _rx, _conn) = test_app(dir.path()).await;
+    let columns: Vec<String> = (0..8).map(|i| format!("column_name_{i}")).collect();
+    let rows: Vec<Vec<Cell>> = (0..40)
+        .map(|r| {
+            columns
+                .iter()
+                .map(|_| Cell::text(format!("value {r}")))
+                .collect()
+        })
+        .collect();
+    app.outcome = Some(QueryOutcome {
+        results: vec![pgrs::db::QueryResult {
+            columns,
+            rows,
+            rows_affected: None,
+            truncated: false,
+            statement_preview: "SELECT * FROM big_table".into(),
+        }],
+        error: None,
+        elapsed_ms: 3,
+    });
+    app.result_cursors = vec![GridCursor::default()];
+    app.focus = Focus::Results;
+    let term = render(&mut app, 80, 24);
+    let text = screen_text(&term);
+    assert!(
+        text.contains('›'),
+        "hidden columns to the right need a chevron: {text}"
+    );
+    assert!(
+        text.contains('█'),
+        "overflowing rows need a scrollbar thumb: {text}"
+    );
+
+    // The cursor row gets a faint full-row band that neighbouring rows lack.
+    let selected = find_rect(&app, |h| {
+        matches!(
+            h,
+            Hit::ResultCell {
+                tab: 0,
+                row: 0,
+                col: 1
+            }
+        )
+    })
+    .unwrap();
+    let below = find_rect(&app, |h| {
+        matches!(
+            h,
+            Hit::ResultCell {
+                tab: 0,
+                row: 1,
+                col: 1
+            }
+        )
+    })
+    .unwrap();
+    let buf = term.backend().buffer();
+    assert_eq!(
+        buf.cell((selected.x, selected.y)).unwrap().bg,
+        pgrs::ui::C_ROW_SELECT
+    );
+    assert_ne!(
+        buf.cell((below.x, below.y)).unwrap().bg,
+        pgrs::ui::C_ROW_SELECT
+    );
+
+    // Moving to the last column reveals the left overflow chevron.
+    app.handle_key(key(KeyCode::End, KeyModifiers::NONE));
+    let term = render(&mut app, 80, 24);
+    let text = screen_text(&term);
+    assert!(
+        text.contains('‹'),
+        "hidden columns to the left need a chevron: {text}"
+    );
+}
+
+#[tokio::test]
+async fn data_browser_surfaces_editability_and_discards_unapplied_filter_drafts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, mut rx, _conn) = test_app(dir.path()).await;
+
+    // Empty Data workspace explains browsing AND inline editing.
+    app.switch_nav(NavTab::Data);
+    let term = render(&mut app, 100, 30);
+    let text = screen_text(&term);
+    assert!(text.contains("Browse & edit table data"), "{text}");
+    assert!(text.contains("inline edit with a primary key"), "{text}");
+    assert!(!text.contains("read-only row browser"), "{text}");
+
+    let users = app
+        .schema
+        .as_ref()
+        .unwrap()
+        .tables
+        .iter()
+        .find(|t| t.name == "users")
+        .cloned()
+        .unwrap();
+    app.open_table(users);
+    wait_table_event(&mut app, &mut rx).await;
+    let term = render(&mut app, 100, 30);
+    let text = screen_text(&term);
+    assert!(text.contains("table · editable"), "{text}");
+
+    // Leaving the filter field discards an unapplied draft.
+    click_hit(&mut app, |h| matches!(h, Hit::DataFilterField));
+    assert_eq!(app.focus, Focus::DataFilter);
+    type_text(&mut app, "active = 1");
+    let term = render(&mut app, 100, 30);
+    assert!(screen_text(&term).contains("active = 1"));
+    let cell = find_rect(&app, |h| matches!(h, Hit::DataCell { row: 0, col: 0 })).unwrap();
+    click_at(&mut app, cell.x + 1, cell.y, MouseButton::Left);
+    assert_eq!(app.focus, Focus::DataGrid);
+    assert_eq!(app.data_tabs[0].filter_input.value, "");
+    let term = render(&mut app, 100, 30);
+    assert!(!screen_text(&term).contains("active = 1"));
+
+    // Applying a filter marks both the panel title and the status context.
+    click_hit(&mut app, |h| matches!(h, Hit::DataFilterField));
+    type_text(&mut app, "active = 1");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    wait_table_event(&mut app, &mut rx).await;
+    let term = render(&mut app, 100, 30);
+    let text = screen_text(&term);
+    assert!(text.contains("filtered · 2 rows"), "{text}");
+    let status = last_status_line(&term);
+    assert!(status.contains("filtered"), "{status}");
+
+    // Sorting shows the active column/direction in the status context.
+    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::NONE));
+    wait_table_event(&mut app, &mut rx).await;
+    let term = render(&mut app, 100, 30);
+    let status = last_status_line(&term);
+    assert!(status.contains("sort id ▲"), "{status}");
+
+    // Esc in the filter field restores the applied expression.
+    click_hit(&mut app, |h| matches!(h, Hit::DataFilterField));
+    type_text(&mut app, " AND 1=0");
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.focus, Focus::DataGrid);
+    assert_eq!(app.data_tabs[0].filter_input.value, "active = 1");
+}
+
+#[tokio::test]
+async fn history_modal_filters_queries_and_loads_the_matching_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _rx, _conn) = test_app(dir.path()).await;
+    let now = app.now;
+    app.data.history.insert(
+        0,
+        HistoryEntry {
+            ts: now + 5,
+            sql: "SELECT * FROM orders WHERE total > 100;".into(),
+            connection: "Prod PostgreSQL".into(),
+            kind: DbKind::Postgres,
+            ok: true,
+            elapsed_ms: 8,
+            rows: Some(4),
+            summary: "4 rows".into(),
+        },
+    );
+    app.data.history.push(HistoryEntry {
+        ts: now - 5,
+        sql: "SELECT * FROM missing_table;".into(),
+        connection: "Prod PostgreSQL".into(),
+        kind: DbKind::Postgres,
+        ok: false,
+        elapsed_ms: 2,
+        rows: None,
+        summary: "relation \"missing_table\" does not exist".into(),
+    });
+    app.open_history();
+    let term = render(&mut app, 100, 30);
+    let text = screen_text(&term);
+    assert!(text.contains("Query History"), "{text}");
+    assert!(text.contains("3 of 3"), "{text}");
+    assert!(text.contains("Filter history"), "{text}");
+
+    // Typing filters entries live by SQL, connection and summary/status.
+    type_text(&mut app, "orders");
+    let term = render(&mut app, 100, 30);
+    let text = screen_text(&term);
+    assert!(text.contains("1 of 3"), "{text}");
+    assert!(text.contains("SELECT * FROM orders"), "{text}");
+    assert!(!text.contains("SELECT 1;"), "{text}");
+    let status = last_status_line(&term);
+    assert!(status.contains("1 of 3 queries"), "{status}");
+
+    // Enter loads the filtered entry into the editor.
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.overlay.is_none());
+    assert_eq!(app.focus, Focus::Editor);
+    assert_eq!(app.editor.text(), "SELECT * FROM orders WHERE total > 100;");
+    assert!(
+        app.toast
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("History query loaded")
+    );
+
+    // Filtering by status labels ("failed") then double-clicking loads the row.
+    app.open_history();
+    let _ = render(&mut app, 100, 30);
+    type_text(&mut app, "failed");
+    let term = render(&mut app, 100, 30);
+    let text = screen_text(&term);
+    assert!(text.contains("1 of 3"), "{text}");
+    assert!(text.contains("SELECT * FROM missing_table;"), "{text}");
+    let row = find_rect(&app, |h| matches!(h, Hit::HistoryItem(0))).unwrap();
+    click_at(&mut app, row.x + 5, row.y, MouseButton::Left);
+    click_at(&mut app, row.x + 5, row.y, MouseButton::Left);
+    assert!(app.overlay.is_none());
+    assert_eq!(app.editor.text(), "SELECT * FROM missing_table;");
+
+    // Clearing the filter brings every entry back, and an unmatched filter
+    // shows an explanatory empty state instead of an empty list.
+    app.open_history();
+    let _ = render(&mut app, 100, 30);
+    type_text(&mut app, "zzz-no-such-query");
+    let term = render(&mut app, 100, 30);
+    let text = screen_text(&term);
+    assert!(text.contains("0 of 3"), "{text}");
+    assert!(
+        text.contains("No history entries match this filter."),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn ai_drawer_styles_markdown_headings_bullets_and_code_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _rx, _conn) = test_app(dir.path()).await;
+    app.data.settings.ai.enabled = true;
+    app.ai.open = true;
+    app.focus = Focus::AiPrompt;
+    app.ai.output = "## Summary\n\nUse `idx_orders` and **index** scans.\n\n- first item\n- second item\n\n```sql\nSELECT id\nFROM orders;\n```\n\n> quoted note".to_string();
+    app.ai.auto_scroll = false;
+    app.ai.scroll = 0;
+    let term = render(&mut app, 140, 36);
+    let text = screen_text(&term);
+    assert!(text.contains("▎ Summary"), "{text}");
+    assert!(text.contains("Use idx_orders and index scans."), "{text}");
+    assert!(text.contains("• first item"), "{text}");
+    assert!(text.contains("SELECT id"), "{text}");
+    assert!(text.contains("▏ quoted note"), "{text}");
+    assert!(!text.contains("```"), "{text}");
+    assert!(!text.contains("**"), "{text}");
+
+    // Fenced SQL is drawn on the elevated code background.
+    let out = app.layout.ai_output.expect("ai output visible");
+    let buf = term.backend().buffer();
+    let mut has_code_bg = false;
+    for y in out.y..out.bottom() {
+        for x in out.x..out.right() {
+            if buf.cell((x, y)).unwrap().bg == pgrs::ui::C_EDITOR_LINE {
+                has_code_bg = true;
+            }
+        }
+    }
+    assert!(has_code_bg, "fenced code should use the code background");
+    assert!(last_status_line(&term).contains("Enter send"));
+}
+
+#[tokio::test]
+async fn overlay_status_context_editor_selection_and_error_guidance_adapt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _rx, _conn) = test_app(dir.path()).await;
+
+    // Settings reports the active field position instead of repeating hints.
+    app.handle_key(key(KeyCode::F(9), KeyModifiers::NONE));
+    let term = render(&mut app, 100, 30);
+    let status = last_status_line(&term);
+    assert!(
+        status.contains(&format!(
+            "Field 1/{} · AI ASSISTANT",
+            pgrs::forms::SETTINGS_FIELDS.len()
+        )),
+        "{status}"
+    );
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    let term = render(&mut app, 100, 30);
+    let status = last_status_line(&term);
+    assert!(status.contains("Field 2/11 · TOOL"), "{status}");
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+
+    // Connection form: visible field count follows the selected database kind.
+    app.open_new_connection_form(DbKind::Sqlite);
+    let term = render(&mut app, 100, 30);
+    assert!(last_status_line(&term).contains("Field 1/3 · NAME"));
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    let term = render(&mut app, 100, 30);
+    assert!(last_status_line(&term).contains("Field 3/3 · SQLITE FILE"));
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+
+    // Record overlay reports the selected field kind.
+    app.overlay = Some(Overlay::Record(pgrs::forms::RecordModal::new(
+        "Row 1".into(),
+        vec!["id".into(), "note".into()],
+        vec![Cell::number("1"), Cell::null()],
+    )));
+    let term = render(&mut app, 100, 30);
+    assert!(last_status_line(&term).contains("Field 1/2 · number"));
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    let term = render(&mut app, 100, 30);
+    assert!(last_status_line(&term).contains("Field 2/2 · NULL"));
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+
+    // Help overlay reports scroll progress.
+    app.open_help();
+    let _ = render(&mut app, 100, 24);
+    app.handle_key(key(KeyCode::PageDown, KeyModifiers::NONE));
+    let term = render(&mut app, 100, 24);
+    let status = last_status_line(&term);
+    assert!(status.contains("% scrolled"), "{status}");
+    assert!(!status.contains("0% scrolled"), "{status}");
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+
+    // Query errors only suggest the AI Fix action while AI is enabled.
+    app.outcome = Some(QueryOutcome {
+        results: Vec::new(),
+        error: Some(pgrs::db::QueryError {
+            message: "syntax error at or near \"FROM\"".into(),
+            statement_index: Some(0),
+            statement: Some("SELECT FROM;".into()),
+        }),
+        elapsed_ms: 1,
+    });
+    app.focus = Focus::Results;
+    let term = render(&mut app, 100, 30);
+    let text = screen_text(&term);
+    assert!(
+        text.contains("Edit the SQL in the editor above and press F5"),
+        "{text}"
+    );
+    assert!(!text.contains("choose Fix"), "{text}");
+    let status = last_status_line(&term);
+    assert!(status.contains("· error"), "{status}");
+    app.data.settings.ai.enabled = true;
+    let term = render(&mut app, 100, 30);
+    let text = screen_text(&term);
+    assert!(text.contains("Press F2 and choose Fix"), "{text}");
+    app.data.settings.ai.enabled = false;
+}

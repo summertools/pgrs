@@ -16,9 +16,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Widget, Wrap};
 
 use crate::app::{
-    App, ConnStatus, Focus, Hit, HitZone, LayoutInfo, NavTab, SidebarSection, SidebarTab,
+    App, ConnStatus, Focus, Hit, HitZone, LayoutInfo, NavTab, Overlay, SidebarSection, SidebarTab,
 };
-use crate::editor::Input;
+use crate::editor::{Input, TextEditor};
 use crate::text::{char_width, display_width, fit, format_count, wrap_text};
 
 // ---------------------------------------------------------------------------
@@ -32,6 +32,8 @@ pub const C_SURFACE: Color = Color::Rgb(15, 22, 33);
 pub const C_SURFACE_HI: Color = Color::Rgb(22, 32, 47);
 pub const C_ELEVATED: Color = Color::Rgb(17, 26, 39);
 pub const C_ROW_ALT: Color = Color::Rgb(12, 18, 28);
+/// Faint full-row highlight under the active grid cursor row.
+pub const C_ROW_SELECT: Color = Color::Rgb(17, 29, 48);
 pub const C_SELECT: Color = Color::Rgb(24, 40, 62);
 pub const C_SELECT_BRIGHT: Color = Color::Rgb(32, 60, 98);
 pub const C_EDITOR_LINE: Color = Color::Rgb(15, 23, 36);
@@ -147,6 +149,38 @@ pub fn set_bg(buf: &mut Buffer, rect: Rect, bg: Color) {
         return;
     }
     buf.set_style(rect, Style::default().bg(bg));
+}
+
+/// Blend an RGB colour toward the app background. Used to dim the workspace
+/// behind modal overlays so dialogs clearly sit in front.
+fn dim_toward_bg(color: Color, keep_pct: u32) -> Color {
+    match color {
+        Color::Rgb(r, g, b) => {
+            let mix = |v: u8, bg: u32| -> u8 {
+                ((v as u32 * keep_pct + bg * (100 - keep_pct)) / 100) as u8
+            };
+            Color::Rgb(mix(r, 8), mix(g, 12), mix(b, 18))
+        }
+        other => other,
+    }
+}
+
+/// Darken everything outside `keep` on the frame buffer (modal backdrop).
+/// The `skip` rect (the status bar with overlay hints and toasts) stays bright
+/// so feedback remains readable while a dialog is open.
+pub fn dim_outside(buf: &mut Buffer, keep: Rect, skip: Rect) {
+    let area = buf.area;
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            if in_rect(keep, x, y) || in_rect(skip, x, y) {
+                continue;
+            }
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.fg = dim_toward_bg(cell.fg, 64);
+                cell.bg = dim_toward_bg(cell.bg, 26);
+            }
+        }
+    }
 }
 
 /// Render a pill button with one cell of horizontal padding. Returns its rect
@@ -455,6 +489,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     if app.overlay.is_some() {
         overlays::draw_overlay(frame, app, area, &mut hits, &mut layout);
+        // Dim the workspace behind every modal so the dialog reads as a clear
+        // foreground layer without hiding context.
+        if let Some(modal) = layout.modal {
+            dim_outside(frame.buffer_mut(), modal, layout.status);
+        }
     }
 
     app.hits = hits;
@@ -727,10 +766,11 @@ fn draw_sidebar(
                     .add_modifier(bold()),
             );
             if content_w >= 6 {
-                let plus = Rect::new(x + content_w - 2, y, 2, 1);
+                // 3-cell-wide target so the small "+" is easy to hit with a mouse.
+                let plus_hit = Rect::new(x + content_w.saturating_sub(3), y, 3, 1);
                 put_raw(
                     buf,
-                    plus.x,
+                    x + content_w.saturating_sub(2),
                     y,
                     1,
                     "+",
@@ -740,10 +780,10 @@ fn draw_sidebar(
                         .add_modifier(bold()),
                 );
                 hits.push(HitZone {
-                    rect: plus,
+                    rect: plus_hit,
                     hit: Hit::NewConnection,
                 });
-                new_conn_rects.push(plus);
+                new_conn_rects.push(plus_hit);
             }
             y += 1;
 
@@ -889,9 +929,28 @@ fn draw_sidebar(
 
             // --- Lower tabs ---------------------------------------------
             if y < area.bottom() {
+                let obj_count = app.schema.as_ref().map(|s| s.tables.len()).unwrap_or(0);
+                let saved_count = app.data.snippets.len();
+                // Counts only appear when both tabs still fit on one row.
+                let obj_counted = format!(" Objects {obj_count} ");
+                let saved_counted = format!(" Saved {saved_count} ");
+                let totals_fit = display_width(&obj_counted) + display_width(&saved_counted) + 4
+                    <= content_w as usize;
+                let obj_plain = " Objects ";
+                let saved_plain = " Saved ";
+                let obj_label = if totals_fit && obj_count > 0 {
+                    obj_counted.as_str()
+                } else {
+                    obj_plain
+                };
+                let saved_label = if totals_fit && saved_count > 0 {
+                    saved_counted.as_str()
+                } else {
+                    saved_plain
+                };
                 let tabs = [
-                    (" Objects ", SidebarTab::Objects),
-                    (" Saved ", SidebarTab::Saved),
+                    (obj_label, SidebarTab::Objects),
+                    (saved_label, SidebarTab::Saved),
                 ];
                 let mut tx = x + 1;
                 for (label, tab) in tabs {
@@ -1041,7 +1100,27 @@ fn draw_objects_list(
             crate::db::TableKind::View => ("◇", C_PURPLE),
         };
         put_raw(buf, x + 1, y, 1, icon, Style::default().fg(color).bg(bg));
-        let name_w = width.saturating_sub(3);
+        // Right-aligned column count gives a quick sense of table shape.
+        let count_label = table.columns.len().to_string();
+        let show_count = width >= 18 && !table.columns.is_empty();
+        let badge_w = if show_count {
+            display_width(&count_label) as u16
+        } else {
+            0
+        };
+        let name_w = width.saturating_sub(4 + if show_count { badge_w + 1 } else { 0 });
+        if show_count {
+            put_right(
+                buf,
+                x,
+                y,
+                width.saturating_sub(1),
+                &count_label,
+                Style::default()
+                    .fg(if selected { C_MUTED } else { C_FAINT })
+                    .bg(bg),
+            );
+        }
         put_raw(
             buf,
             x + 3,
@@ -1144,59 +1223,167 @@ fn draw_saved_list(
 // Status bar
 // ---------------------------------------------------------------------------
 
+/// Number of characters currently selected in the editor (newlines count as
+/// one character, matching what Ctrl+C would copy) without allocating.
+fn editor_selection_chars(editor: &TextEditor) -> usize {
+    let Some((start, end)) = editor.selection_bounds() else {
+        return 0;
+    };
+    if start.row == end.row {
+        let len = editor
+            .lines
+            .get(start.row)
+            .map(|line| line.chars().count())
+            .unwrap_or(0);
+        let a = start.col.min(len);
+        let b = end.col.min(len);
+        return b.saturating_sub(a);
+    }
+    let mut chars = 0usize;
+    if let Some(first) = editor.lines.get(start.row) {
+        chars += first.chars().count().saturating_sub(start.col);
+    }
+    for line in editor.lines.iter().take(end.row).skip(start.row + 1) {
+        chars += 1 + line.chars().count();
+    }
+    chars += 1; // newline before the last (partial) line
+    if let Some(last) = editor.lines.get(end.row) {
+        chars += end.col.min(last.chars().count());
+    }
+    chars
+}
+
 fn status_right(app: &App) -> String {
     if let Some(overlay) = &app.overlay {
         return match overlay {
-            crate::app::Overlay::ConnectionForm(_) => "Tab next · Ctrl+S save · Esc cancel".into(),
-            crate::app::Overlay::BackupForm(_) => "Tab next · ←/→ change · Ctrl+S save".into(),
-            crate::app::Overlay::SnippetForm(_) => "Enter save · Esc cancel".into(),
-            crate::app::Overlay::Settings(_) => "Tab fields · Ctrl+S save · Esc cancel".into(),
-            crate::app::Overlay::Confirm(_) => "←/→ choose · Enter confirm · Esc cancel".into(),
-            crate::app::Overlay::Message(_) => "Enter / Esc close".into(),
-            crate::app::Overlay::Palette(_) => "↑↓ select · Enter run · Esc close".into(),
-            crate::app::Overlay::Help(_) => "↑↓ scroll · Esc close".into(),
-            crate::app::Overlay::Record(_) => "↑↓ field · y copy · Y row · Esc close".into(),
-            crate::app::Overlay::History(_) => "↑↓ select · Enter load · Esc close".into(),
-            crate::app::Overlay::Context(_) => "↑↓ select · Enter run · Esc close".into(),
+            Overlay::ConnectionForm(f) => {
+                let (idx, total) = f.active_position();
+                format!("Field {}/{} · {}", idx + 1, total, f.active_field().label())
+            }
+            Overlay::BackupForm(f) => {
+                let (idx, total) = f.active_position();
+                format!("Field {}/{} · {}", idx + 1, total, f.active_field().label())
+            }
+            Overlay::Settings(f) => {
+                let (idx, total) = f.active_position();
+                format!("Field {}/{} · {}", idx + 1, total, f.active_field().label())
+            }
+            Overlay::SnippetForm(f) => format!(
+                "{} · {} chars",
+                if f.editing_id.is_some() {
+                    "Update snippet"
+                } else {
+                    "New snippet"
+                },
+                f.sql.chars().count()
+            ),
+            Overlay::Confirm(d) => {
+                if d.confirm_selected {
+                    format!("{} selected", d.confirm_label)
+                } else {
+                    "Cancel selected".to_string()
+                }
+            }
+            Overlay::Message(d) => if d.is_error { "Error" } else { "Notice" }.to_string(),
+            Overlay::Palette(p) => format!("{} of {} matches", p.filtered.len(), p.items.len()),
+            Overlay::Help(h) => {
+                let pct = (h.scroll.min(h.max_scroll) * 100).checked_div(h.max_scroll);
+                match pct {
+                    Some(pct) => format!("{pct}% scrolled"),
+                    None => "All shortcuts visible".to_string(),
+                }
+            }
+            Overlay::Record(m) => {
+                let kind = match m.selected_cell() {
+                    Some(cell) if !cell.is_null() => match cell.kind {
+                        crate::db::CellKind::Number => "number",
+                        crate::db::CellKind::Blob => "blob",
+                        _ => "text",
+                    },
+                    _ => "NULL",
+                };
+                format!(
+                    "Field {}/{} · {kind}",
+                    m.selected + 1,
+                    m.columns.len().max(1)
+                )
+            }
+            Overlay::History(h) => format!("{} of {} queries", h.filtered.len(), h.items.len()),
+            Overlay::Context(m) => format!(
+                "{} action{}",
+                m.items.len(),
+                if m.items.len() == 1 { "" } else { "s" }
+            ),
         };
     }
     if app.locked.is_some() {
         return String::new();
     }
     match app.focus {
-        Focus::Editor => format!("Ln {}, Col {}", app.editor.row + 1, app.editor.col + 1),
-        Focus::Results => {
-            if let Some(outcome) = &app.outcome
-                && let Some(res) = outcome.results.get(app.active_result)
-                && res.is_tabular()
-                && !res.rows.is_empty()
-            {
-                let cur = app
-                    .result_cursors
-                    .get(app.active_result)
-                    .copied()
-                    .unwrap_or_default();
-                let col = res.columns.get(cur.col).map(|s| s.as_str()).unwrap_or("?");
-                return format!(
-                    "Row {}/{} · Col {}/{} {}",
-                    cur.row + 1,
-                    format_count(res.rows.len() as u64),
-                    cur.col + 1,
-                    res.columns.len(),
-                    fit(col, 18)
-                );
+        Focus::Editor => {
+            let base = format!("Ln {}, Col {}", app.editor.row + 1, app.editor.col + 1);
+            let selected = editor_selection_chars(&app.editor);
+            if selected > 0 {
+                return format!("{base} · Sel {selected}");
             }
-            "Results".into()
+            let lines = app.editor.lines.len();
+            if lines > 1 {
+                format!("{base} · {lines} lines")
+            } else {
+                base
+            }
+        }
+        Focus::Results => {
+            let mut out = "Results".to_string();
+            if let Some(outcome) = &app.outcome {
+                let active = app
+                    .active_result
+                    .min(outcome.results.len().saturating_sub(1));
+                if let Some(res) = outcome.results.get(active)
+                    && res.is_tabular()
+                    && !res.rows.is_empty()
+                {
+                    let cur = app
+                        .result_cursors
+                        .get(app.active_result)
+                        .copied()
+                        .unwrap_or_default();
+                    let col = res.columns.get(cur.col).map(|s| s.as_str()).unwrap_or("?");
+                    out = format!(
+                        "Row {}/{} · Col {}/{} {}",
+                        cur.row + 1,
+                        format_count(res.rows.len() as u64),
+                        cur.col + 1,
+                        res.columns.len(),
+                        fit(col, 18)
+                    );
+                }
+                if outcome.error.is_some() {
+                    out.push_str(" · error");
+                }
+            }
+            out
         }
         Focus::DataGrid | Focus::DataFilter => {
             if let Some(tab) = app.data_tabs.get(app.active_data_tab) {
                 let total_pages = tab.total_pages();
                 let page_txt = format!("Page {}/{}", tab.page + 1, total_pages);
-                if tab.rows.is_empty() {
+                let mut out = if tab.rows.is_empty() {
                     format!("{page_txt} · 0 rows")
                 } else {
                     format!("{page_txt} · Row {}/{}", tab.cursor.row + 1, tab.rows.len())
+                };
+                if !tab.filter_applied.trim().is_empty() {
+                    out.push_str(" · filtered");
                 }
+                if let Some((col, desc)) = &tab.sort {
+                    out.push_str(&format!(
+                        " · sort {} {}",
+                        fit(col, 14),
+                        if *desc { "▼" } else { "▲" }
+                    ));
+                }
+                out
             } else {
                 "No table open".into()
             }
@@ -1216,7 +1403,12 @@ fn status_right(app: &App) -> String {
             }
         }
         Focus::Backups => {
-            format!("{} backup job(s)", app.data.backup_jobs.len())
+            let total = app.data.backup_jobs.len();
+            if app.running_jobs.is_empty() {
+                format!("{total} backup job(s)")
+            } else {
+                format!("{total} backup job(s) · {} running", app.running_jobs.len())
+            }
         }
         Focus::Sidebar => "Sidebar · F4 / Esc to leave".into(),
         Focus::AiPrompt => "Enter send · F3 insert SQL · Esc close AI".into(),
@@ -1266,6 +1458,7 @@ fn hint_pairs(app: &App) -> Vec<(&'static str, &'static str)> {
             }
             crate::app::Overlay::History(_) => {
                 vec![
+                    ("type", "filter"),
                     ("↑↓", "select"),
                     ("Enter", "load into editor"),
                     ("Esc", "close"),
@@ -1309,6 +1502,8 @@ fn hint_pairs(app: &App) -> Vec<(&'static str, &'static str)> {
             ("[ ]", "page"),
             ("y/Y", "copy"),
             ("o", "detail"),
+            ("r", "reload"),
+            ("Esc", "editor"),
         ],
         Focus::DataFilter => vec![("Enter", "apply filter"), ("Esc", "cancel")],
         Focus::DataEdit => vec![
@@ -1359,7 +1554,7 @@ fn hint_pairs(app: &App) -> Vec<(&'static str, &'static str)> {
         Focus::AiPrompt => vec![
             ("Enter", "send"),
             ("F3", "insert SQL"),
-            ("↑↓ PgUp/PgDn", "scroll output"),
+            ("↑↓", "scroll"),
             ("F2", "close AI"),
         ],
     }
@@ -1423,17 +1618,16 @@ fn draw_status(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<HitZ
                 );
                 return;
             }
-            // Key hints
+            // Key hints: only draw complete key/label pairs that fit so the bar
+            // never ends in a clipped half-word or dangling ellipsis.
             let pairs = hint_pairs(app);
             let mut x = left_x;
             let end = left_x + left_w;
             for (key, label) in pairs {
-                if x >= end {
-                    break;
-                }
                 let key_label = format!(" {key} ");
                 let kw = display_width(&key_label) as u16;
-                if x + kw >= end {
+                let lw = display_width(label) as u16;
+                if x + kw + 1 + lw > end {
                     break;
                 }
                 put_raw(
@@ -1448,15 +1642,11 @@ fn draw_status(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<HitZ
                         .add_modifier(bold()),
                 );
                 x += kw + 1;
-                let avail = end.saturating_sub(x + 1);
-                if avail == 0 {
-                    break;
-                }
-                let lw = put(
+                put_raw(
                     buf,
                     x,
                     y,
-                    avail,
+                    lw,
                     label,
                     Style::default().fg(C_MUTED).bg(C_SURFACE),
                 );

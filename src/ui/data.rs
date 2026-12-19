@@ -14,6 +14,7 @@ use super::{
 };
 use crate::app::{App, Focus, Hit, HitZone, LayoutInfo};
 use crate::db::TableKind;
+use crate::editor::Input;
 use crate::text::{display_width, fit, format_count};
 
 pub fn draw_data(
@@ -50,7 +51,7 @@ pub fn draw_data(
     let editable =
         tab.table.kind == TableKind::Table && tab.table.columns.iter().any(|c| c.primary_key);
     let kind_note = if editable {
-        format!("  {} ", tab.table.kind.label())
+        format!("  {} · editable ", tab.table.kind.label())
     } else {
         format!("  {} · read-only ", tab.table.kind.label())
     };
@@ -66,9 +67,14 @@ pub fn draw_data(
         Span::styled(kind_note, Style::default().fg(C_FAINT)),
     ]);
     let pages = tab.total_pages().max(1);
+    let filter_mark = if tab.filter_applied.trim().is_empty() {
+        ""
+    } else {
+        "filtered · "
+    };
     let right_text = if tab.loading {
         format!(
-            " {} loading… · page {}/{} ",
+            " {} loading… · {filter_mark}page {}/{} ",
             spinner(app),
             tab.page + 1,
             pages
@@ -78,7 +84,7 @@ pub fn draw_data(
             .total_rows
             .map(|n| format!("{} rows", format_count(n)))
             .unwrap_or_else(|| "— rows".to_string());
-        format!(" {total} · page {}/{} ", tab.page + 1, pages)
+        format!(" {filter_mark}{total} · page {}/{} ", tab.page + 1, pages)
     };
     let right_title = Line::from(Span::styled(right_text, Style::default().fg(C_MUTED)));
     let block = panel_block(left_title, Some(right_title), focused, C_PANEL);
@@ -201,7 +207,7 @@ fn draw_data_empty(frame: &mut Frame, app: &mut App, area: Rect, layout: &mut La
             ),
         ]),
         Some(Line::from(Span::styled(
-            " read-only row browser ",
+            " inline edit with a primary key ",
             Style::default().fg(C_FAINT),
         ))),
         false,
@@ -255,13 +261,13 @@ fn draw_data_empty(frame: &mut Frame, app: &mut App, area: Rect, layout: &mut La
                     rect,
                     "▦",
                     C_CYAN,
-                    "Browse table data",
+                    "Browse & edit table data",
                     &[
                         "Pick a table in the Objects list on the left (F4 focuses the sidebar)."
                             .to_string(),
                         "Click a column header or press s to sort; press f to enter a WHERE filter."
                             .to_string(),
-                        "Rows load 100 at a time. Everything here is read-only — edit data with SQL."
+                        "Press Enter or double-click a cell to edit inline — tables with a primary key save with Enter, and Esc discards the draft."
                             .to_string(),
                     ],
                     "F4 Objects · Ctrl+P → Browse: …",
@@ -592,7 +598,8 @@ fn draw_data_toolbar(
                 });
                 x = r.right() + 1;
             }
-            let has_clear = !tab.filter_input.is_empty() || !tab.filter_applied.is_empty();
+            let applied = !tab.filter_applied.trim().is_empty();
+            let has_clear = applied || (focus_filter && !tab.filter_input.is_empty());
             let mut filter_end = end;
             if has_clear && end.saturating_sub(x) >= 8 {
                 let clear_rect = Rect::new(end - 3, y, 3, 1);
@@ -621,30 +628,25 @@ fn draw_data_toolbar(
                 } else {
                     Color::Rgb(7, 11, 18)
                 };
-                // accent bar
-                put_raw(
-                    buf,
-                    x,
-                    y,
-                    1,
-                    "▌",
-                    Style::default()
-                        .fg(if focus_filter {
-                            C_ACCENT
-                        } else {
-                            super::C_BORDER
-                        })
-                        .bg(C_PANEL),
-                );
-                draw_input(
-                    buf,
-                    rect,
-                    &tab.filter_input,
-                    focus_filter,
-                    "WHERE  e.g. status = 'active'",
-                    C_TEXT,
-                    bg,
-                );
+                // accent bar: blue while editing, amber when a filter is
+                // applied and idle, border colour when unused.
+                let accent = if focus_filter {
+                    C_ACCENT
+                } else if applied {
+                    C_AMBER
+                } else {
+                    super::C_BORDER
+                };
+                put_raw(buf, x, y, 1, "▌", Style::default().fg(accent).bg(C_PANEL));
+                let placeholder = "WHERE  e.g. status = 'active'";
+                if focus_filter {
+                    draw_input(buf, rect, &tab.filter_input, true, placeholder, C_TEXT, bg);
+                } else {
+                    // While focus is elsewhere show only the applied
+                    // expression, never an uncommitted draft.
+                    let shown = Input::with_value(tab.filter_applied.clone(), false);
+                    draw_input(buf, rect, &shown, false, placeholder, C_TEXT, bg);
+                }
                 hits.push(HitZone {
                     rect,
                     hit: Hit::DataFilterField,

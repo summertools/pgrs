@@ -1,14 +1,16 @@
 //! Shared data grid used by the query result view and the table browser.
 //! Renders a frozen row-number gutter, sticky header, whole-column horizontal
-//! scrolling and cell-level selection.
+//! scrolling, a full-row cursor highlight, overflow chevrons and a vertical
+//! scrollbar — all with cell-level selection.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 
 use super::{
-    C_ACCENT, C_BORDER, C_CYAN, C_FAINT, C_MUTED, C_PANEL, C_PURPLE, C_ROW_ALT, C_SELECT,
-    C_SELECT_BRIGHT, C_SURFACE_HI, C_TEXT, bold, put, put_centered, put_raw, put_right, set_bg,
+    C_ACCENT, C_BORDER, C_CYAN, C_FAINT, C_MUTED, C_PANEL, C_PURPLE, C_ROW_ALT, C_ROW_SELECT,
+    C_SELECT, C_SELECT_BRIGHT, C_SURFACE_HI, C_TEXT, bold, put, put_centered, put_raw, put_right,
+    set_bg,
 };
 use crate::app::{GridCursor, Hit, HitZone};
 use crate::db::CellKind;
@@ -79,10 +81,19 @@ pub fn draw_grid(
         .saturating_add(rows_len.saturating_sub(1));
     let num_w = last_num.to_string().len().max(2) as u16;
     let gutter_w = num_w + 2;
-    if area.width <= gutter_w + 3 {
+    let visible_rows = area.height.saturating_sub(1) as usize;
+    // Reserve one cell on the right for a vertical scrollbar when the rows
+    // overflow the viewport (never on tiny widths where data needs the room).
+    let need_vscroll = rows_len > visible_rows && visible_rows > 0;
+    let sb_w: u16 = if need_vscroll && area.width > gutter_w + 8 {
+        1
+    } else {
+        0
+    };
+    if area.width <= gutter_w + sb_w + 3 {
         return GridInfo::default();
     }
-    let data_width = area.width - gutter_w;
+    let data_width = area.width - gutter_w - sb_w;
 
     let mut widths = vec![0usize; ncols];
     let mut headers = Vec::with_capacity(ncols);
@@ -120,7 +131,6 @@ pub fn draw_grid(
     }
 
     // --- Vertical viewport ------------------------------------------------
-    let visible_rows = area.height.saturating_sub(1) as usize;
     if visible_rows > 0 && rows_len > 0 {
         if spec.cursor.row < spec.cursor.top_row {
             spec.cursor.top_row = spec.cursor.row;
@@ -162,6 +172,20 @@ pub fn draw_grid(
     // --- Header -----------------------------------------------------------
     let header_bg = C_SURFACE_HI;
     set_bg(buf, Rect::new(area.x, area.y, area.width, 1), header_bg);
+    if off > 0 && num_w >= 2 {
+        // Columns are hidden to the left.
+        put_raw(
+            buf,
+            area.x,
+            area.y,
+            1,
+            "‹",
+            Style::default()
+                .fg(C_ACCENT)
+                .bg(header_bg)
+                .add_modifier(bold()),
+        );
+    }
     put_right(
         buf,
         area.x,
@@ -185,11 +209,11 @@ pub fn draw_grid(
         let mut used = 0usize;
         for j in off..vis_end.min(ncols) {
             let chunk_x = area.x + gutter_w + used as u16;
-            if chunk_x >= area.right() {
+            if chunk_x >= area.x + gutter_w + data_width {
                 break;
             }
             let cw = chunk_w[j];
-            let vis_w = cw.min(area.right().saturating_sub(chunk_x) as usize) as u16;
+            let vis_w = cw.min((data_width as usize).saturating_sub(used)) as u16;
             let sorted = matches!(spec.sort, Some((col, _)) if col == spec.columns[j].as_str());
             let style = if sorted {
                 Style::default()
@@ -206,7 +230,7 @@ pub fn draw_grid(
             if inner > 0 {
                 put(buf, chunk_x + 1, area.y, inner as u16, &headers[j], style);
             }
-            if (cw - 1) < area.right().saturating_sub(chunk_x) as usize {
+            if (cw - 1) < vis_w as usize {
                 put_raw(
                     buf,
                     chunk_x + cw as u16 - 1,
@@ -224,6 +248,33 @@ pub fn draw_grid(
             }
             used += cw;
         }
+    }
+    // More columns exist off-screen to the right: pin a chevron to the edge.
+    if vis_end < ncols {
+        let cx = area.right().saturating_sub(sb_w + 1);
+        if cx >= area.x + gutter_w {
+            put_raw(
+                buf,
+                cx,
+                area.y,
+                1,
+                "›",
+                Style::default()
+                    .fg(C_ACCENT)
+                    .bg(header_bg)
+                    .add_modifier(bold()),
+            );
+        }
+    }
+    if sb_w == 1 {
+        put_raw(
+            buf,
+            area.right() - 1,
+            area.y,
+            1,
+            "│",
+            Style::default().fg(C_BORDER).bg(header_bg),
+        );
     }
 
     let info = GridInfo {
@@ -274,15 +325,22 @@ pub fn draw_grid(
         } else {
             C_ROW_ALT
         };
-        set_bg(buf, Rect::new(area.x, y, area.width, 1), base_bg);
         let row_selected = abs == spec.cursor.row;
+        // A faint full-width band keeps the cursor row easy to track across
+        // wide grids; the selected cell stays much brighter on top of it.
+        let row_bg = if row_selected && spec.focused {
+            C_ROW_SELECT
+        } else {
+            base_bg
+        };
+        set_bg(buf, Rect::new(area.x, y, area.width, 1), row_bg);
         let num_style = if row_selected && spec.focused {
             Style::default()
                 .fg(C_ACCENT)
-                .bg(base_bg)
+                .bg(row_bg)
                 .add_modifier(bold())
         } else {
-            Style::default().fg(C_FAINT).bg(base_bg)
+            Style::default().fg(C_FAINT).bg(row_bg)
         };
         put_right(
             buf,
@@ -298,16 +356,16 @@ pub fn draw_grid(
             y,
             1,
             "│",
-            Style::default().fg(C_BORDER).bg(base_bg),
+            Style::default().fg(C_BORDER).bg(row_bg),
         );
         let mut used = 0usize;
         for j in off..vis_end.min(ncols) {
             let chunk_x = area.x + gutter_w + used as u16;
-            if chunk_x >= area.right() {
+            if chunk_x >= area.x + gutter_w + data_width {
                 break;
             }
             let cw = chunk_w[j];
-            let avail = area.right().saturating_sub(chunk_x) as usize;
+            let avail = (data_width as usize).saturating_sub(used);
             let vis_w = cw.min(avail) as u16;
             let cell_selected = row_selected && j == spec.cursor.col;
             let cell_bg = if cell_selected {
@@ -317,9 +375,9 @@ pub fn draw_grid(
                     C_SELECT
                 }
             } else {
-                base_bg
+                row_bg
             };
-            if cell_bg != base_bg {
+            if cell_bg != row_bg {
                 set_bg(buf, Rect::new(chunk_x, y, vis_w, 1), cell_bg);
             }
             let inner = (vis_w.saturating_sub(2) as usize).min(widths[j]);
@@ -352,7 +410,7 @@ pub fn draw_grid(
                 };
                 put_raw(buf, x, y, inner as u16, &fitted, style);
             }
-            if (cw - 1) < avail {
+            if (cw - 1) < vis_w as usize {
                 put_raw(
                     buf,
                     chunk_x + cw as u16 - 1,
@@ -375,6 +433,43 @@ pub fn draw_grid(
                 hit,
             });
             used += cw;
+        }
+    }
+
+    // --- Vertical scrollbar ----------------------------------------------
+    if sb_w == 1 {
+        let sx = area.right() - 1;
+        let track_h = visible_rows;
+        let thumb_len = ((track_h * track_h) / rows_len.max(1)).clamp(1, track_h);
+        let max_top = rows_len.saturating_sub(visible_rows).max(1);
+        let thumb_pos = (spec.cursor.top_row.min(max_top) * (track_h - thumb_len)) / max_top;
+        for r in 0..track_h {
+            let y = area.y + 1 + r as u16;
+            let abs = spec.cursor.top_row + r;
+            let base = if abs < rows_len {
+                if abs.is_multiple_of(2) {
+                    C_PANEL
+                } else {
+                    C_ROW_ALT
+                }
+            } else {
+                C_PANEL
+            };
+            let in_thumb = r >= thumb_pos && r < thumb_pos + thumb_len;
+            if in_thumb {
+                put_raw(
+                    buf,
+                    sx,
+                    y,
+                    1,
+                    "█",
+                    Style::default()
+                        .fg(if spec.focused { C_ACCENT } else { C_MUTED })
+                        .bg(base),
+                );
+            } else {
+                put_raw(buf, sx, y, 1, "│", Style::default().fg(C_BORDER).bg(base));
+            }
         }
     }
     info
