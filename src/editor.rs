@@ -335,6 +335,9 @@ pub struct TextEditor {
     last_edit: Option<(Instant, EditGroup)>,
     preferred_col: Option<usize>,
     pub page_rows: usize,
+    /// True after a mouse-wheel scroll: keep the viewport where the user put
+    /// it until the next cursor movement or edit snaps back to the cursor.
+    free_scroll: bool,
 }
 
 impl Default for TextEditor {
@@ -357,6 +360,7 @@ impl TextEditor {
             last_edit: None,
             preferred_col: None,
             page_rows: 10,
+            free_scroll: false,
         }
     }
 
@@ -534,6 +538,7 @@ impl TextEditor {
         self.preferred_col = None;
         self.scroll_row = 0;
         self.scroll_col = 0;
+        self.free_scroll = false;
     }
 
     pub fn clear(&mut self) {
@@ -621,6 +626,7 @@ impl TextEditor {
 
     /// Insert text (from paste, AI, etc.) as one undo step.
     pub fn insert_str(&mut self, text: &str) {
+        self.free_scroll = false;
         let normalized = Self::normalize_newlines(text);
         self.insert_typed(&normalized, EditGroup::Other);
     }
@@ -990,12 +996,18 @@ impl TextEditor {
         let last_row = self.lines.len().saturating_sub(1);
         self.row = self.row.min(last_row);
         self.col = self.col.min(self.line_len(self.row));
+        let max_scroll_row = self.lines.len().saturating_sub(visible_rows);
+        if self.free_scroll {
+            // The user scrolled with the mouse wheel: keep the viewport where
+            // they put it (clamped) until a key press or click moves the cursor.
+            self.scroll_row = self.scroll_row.min(max_scroll_row);
+            return;
+        }
         if self.row < self.scroll_row {
             self.scroll_row = self.row;
         } else if self.row >= self.scroll_row + visible_rows {
             self.scroll_row = self.row + 1 - visible_rows;
         }
-        let max_scroll_row = self.lines.len().saturating_sub(visible_rows);
         self.scroll_row = self.scroll_row.min(max_scroll_row);
 
         if text_width > 0 {
@@ -1017,6 +1029,7 @@ impl TextEditor {
     /// Mouse click/drag: place the cursor at a visual position. Line numbers
     /// are handled by the caller; `text_col` is relative to the text viewport.
     pub fn set_cursor_from_mouse(&mut self, row: usize, visual_col: usize, extend: bool) {
+        self.free_scroll = false;
         let row = row.min(self.lines.len().saturating_sub(1));
         let target = self.scroll_col + visual_col;
         let col = self.char_col_at_visual(row, target);
@@ -1030,6 +1043,7 @@ impl TextEditor {
     }
 
     pub fn begin_mouse_selection(&mut self, row: usize, visual_col: usize) {
+        self.free_scroll = false;
         let row = row.min(self.lines.len().saturating_sub(1));
         let target = self.scroll_col + visual_col;
         let col = self.char_col_at_visual(row, target);
@@ -1040,8 +1054,81 @@ impl TextEditor {
         self.break_coalesce();
     }
 
+    /// Scroll the text view by `delta_rows` without moving the cursor (mouse
+    /// wheel over the editor). The next key press or click snaps back.
+    pub fn scroll_view(&mut self, delta_rows: i64, visible_rows: usize) {
+        let visible_rows = visible_rows.max(1);
+        let max_scroll = self.lines.len().saturating_sub(visible_rows) as i64;
+        let next = (self.scroll_row as i64 + delta_rows).clamp(0, max_scroll.max(0));
+        self.scroll_row = next as usize;
+        self.free_scroll = true;
+    }
+
+    /// Leave free (wheel) scrolling so the next draw brings the cursor back
+    /// into view.
+    pub fn snap_to_cursor(&mut self) {
+        self.free_scroll = false;
+    }
+
+    /// Double-click: select the word (or single punctuation character) at a
+    /// visual mouse position. Clicking just after a word selects that word.
+    pub fn select_word_at(&mut self, row: usize, visual_col: usize) {
+        self.free_scroll = false;
+        let row = row.min(self.lines.len().saturating_sub(1));
+        let target = self.scroll_col + visual_col;
+        let col = self.char_col_at_visual(row, target);
+        let chars: Vec<char> = self.lines[row].chars().collect();
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let (start, end) = if col < chars.len() && is_word(chars[col]) {
+            let mut start = col;
+            while start > 0 && is_word(chars[start - 1]) {
+                start -= 1;
+            }
+            let mut end = col;
+            while end < chars.len() && is_word(chars[end]) {
+                end += 1;
+            }
+            (start, end)
+        } else if col > 0
+            && col <= chars.len()
+            && is_word(chars[col - 1])
+            && (col == chars.len() || chars[col].is_whitespace())
+        {
+            // Clicked in whitespace (or just past the end of the line) right
+            // after a word: select that word instead of the space.
+            let mut start = col - 1;
+            while start > 0 && is_word(chars[start - 1]) {
+                start -= 1;
+            }
+            (start, col)
+        } else if col < chars.len() {
+            (col, col + 1)
+        } else {
+            (col, col)
+        };
+        self.row = row;
+        self.col = end;
+        self.anchor = (start < end).then_some(Pos { row, col: start });
+        self.preferred_col = None;
+        self.break_coalesce();
+    }
+
+    /// Triple-click: select the whole clicked line (excluding the newline).
+    pub fn select_line_at(&mut self, row: usize) {
+        self.free_scroll = false;
+        let row = row.min(self.lines.len().saturating_sub(1));
+        let len = self.line_len(row);
+        self.row = row;
+        self.col = len;
+        self.anchor = (len > 0).then_some(Pos { row, col: 0 });
+        self.preferred_col = None;
+        self.break_coalesce();
+    }
+
     /// Apply an editing/navigation key. Returns `true` when consumed.
     pub fn handle_key(&mut self, key: &KeyEvent) -> bool {
+        // Any keyboard interaction returns the viewport to the cursor.
+        self.free_scroll = false;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -1389,5 +1476,74 @@ mod tests {
         ed.begin_mouse_selection(0, 6);
         ed.set_cursor_from_mouse(0, 11, true);
         assert_eq!(ed.selection_text().unwrap(), "world");
+    }
+
+    #[test]
+    fn double_and_triple_click_select_words_and_lines() {
+        let mut ed = TextEditor::new();
+        ed.replace_all("SELECT name, 名字 FROM users;");
+        // Double-click inside an ASCII word.
+        ed.select_word_at(0, 8);
+        assert_eq!(ed.selection_text().as_deref(), Some("name"));
+        assert_eq!((ed.row, ed.col), (0, 11));
+        // Double-click on a CJK word (wide characters).
+        ed.select_word_at(0, 14);
+        assert_eq!(ed.selection_text().as_deref(), Some("名字"));
+        // Clicking the space right after a word selects the word before it.
+        ed.select_word_at(0, 17);
+        assert_eq!(ed.selection_text().as_deref(), Some("名字"));
+        // Clicking just past the end of the line selects the trailing word.
+        ed.replace_all("hello world");
+        ed.select_word_at(0, 11);
+        assert_eq!(ed.selection_text().as_deref(), Some("world"));
+        // Typing replaces the selected word.
+        ed.insert_str("there");
+        assert_eq!(ed.text(), "hello there");
+        // Single punctuation characters select just themselves.
+        ed.replace_all("a,b");
+        ed.select_word_at(0, 1);
+        assert_eq!(ed.selection_text().as_deref(), Some(","));
+
+        // Triple-click selects the whole line.
+        ed.replace_all("  SELECT 1;\nSELECT 2;");
+        ed.select_line_at(1);
+        assert_eq!(ed.selection_text().as_deref(), Some("SELECT 2;"));
+        assert_eq!((ed.row, ed.col), (1, 9));
+        // An empty line selects nothing without panicking.
+        ed.replace_all("\n\nx");
+        ed.select_line_at(0);
+        assert!(ed.selection_text().is_none());
+    }
+
+    #[test]
+    fn wheel_scroll_is_free_until_the_next_key_or_click() {
+        let text = (1..=30)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut ed = TextEditor::new();
+        ed.replace_all(&text);
+        ed.ensure_visible(10, 40);
+        ed.scroll_view(6, 10);
+        ed.ensure_visible(10, 40);
+        assert_eq!(ed.scroll_row, 6);
+        assert_eq!(ed.row, 0, "wheel scrolling must not move the cursor");
+        // Clamped at the bottom.
+        ed.scroll_view(1000, 10);
+        ed.ensure_visible(10, 40);
+        assert_eq!(ed.scroll_row, 20);
+        // A key press snaps the viewport back to the cursor.
+        ed.handle_key(&key(KeyCode::Down, KeyModifiers::NONE));
+        ed.ensure_visible(10, 40);
+        assert_eq!(ed.row, 1);
+        assert_eq!(ed.scroll_row, 1);
+        // A mouse click also ends free scrolling.
+        ed.scroll_view(6, 10);
+        ed.ensure_visible(10, 40);
+        assert_eq!(ed.scroll_row, 7);
+        ed.set_cursor_from_mouse(8, 0, false);
+        assert!(!ed.free_scroll);
+        ed.ensure_visible(10, 40);
+        assert!(ed.row >= ed.scroll_row && ed.row < ed.scroll_row + 10);
     }
 }

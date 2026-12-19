@@ -929,6 +929,10 @@ fn draw_sidebar(
 
             // --- Lower tabs ---------------------------------------------
             if y < area.bottom() {
+                // The whole lower section (tabs + list) belongs to the lower
+                // sidebar area, so clicks and wheel events on the tabs row are
+                // routed to Objects / Saved as well.
+                lower_rect = Some(Rect::new(x, y, content_w, area.bottom().saturating_sub(y)));
                 let obj_count = app.schema.as_ref().map(|s| s.tables.len()).unwrap_or(0);
                 let saved_count = app.data.snippets.len();
                 // Counts only appear when both tabs still fit on one row.
@@ -977,7 +981,6 @@ fn draw_sidebar(
                 let list_top = y;
                 let list_h = area.bottom().saturating_sub(list_top);
                 if list_h > 0 {
-                    lower_rect = Some(Rect::new(x, list_top, content_w, list_h));
                     match app.sidebar_tab {
                         SidebarTab::Objects => {
                             draw_objects_list(

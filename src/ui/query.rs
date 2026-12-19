@@ -35,7 +35,7 @@ pub fn draw_query(
     }
     let [toolbar_area, rest] =
         Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(area);
-    draw_toolbar(frame, app, toolbar_area, hits);
+    draw_toolbar(frame, app, toolbar_area, hits, layout);
 
     let total = rest.height;
     let editor_h = if total <= 9 {
@@ -49,10 +49,17 @@ pub fn draw_query(
     draw_results(frame, app, results_area, hits, layout);
 }
 
-fn draw_toolbar(frame: &mut Frame, app: &App, area: Rect, hits: &mut Vec<HitZone>) {
+fn draw_toolbar(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+    hits: &mut Vec<HitZone>,
+    layout: &mut LayoutInfo,
+) {
     if area.width == 0 || area.height == 0 {
         return;
     }
+    layout.query_toolbar = Some(area);
     let running = app.query_running;
     let empty = app.editor.is_empty();
     let spin = spinner(app).to_string();
@@ -331,6 +338,8 @@ fn build_editor_spans(
 }
 
 fn draw_editor(frame: &mut Frame, app: &mut App, area: Rect, layout: &mut LayoutInfo) {
+    layout.editor_panel = Some(area);
+    layout.editor_gutter = None;
     if area.width < 6 || area.height < 3 {
         layout.editor_text = None;
         return;
@@ -375,6 +384,7 @@ fn draw_editor(frame: &mut Frame, app: &mut App, area: Rect, layout: &mut Layout
         layout.editor_text = None;
         return;
     }
+    layout.editor_gutter = Some(Rect::new(inner.x, inner.y, gutter, inner.height));
     let text_w = inner.width - gutter;
     let visible_rows = inner.height as usize;
     app.editor.page_rows = visible_rows;

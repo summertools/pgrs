@@ -1133,14 +1133,23 @@ fn help_lines() -> Vec<Line<'static>> {
         section("MOUSE & CLIPBOARD"),
         item(
             "Clicks",
-            "Header workspace/vault/AI chips, sidebar rows, toolbar pills, cells, tabs",
+            "Header chips, sidebar rows & tabs, toolbar pills, cells, tabs — clicking a panel background or title focuses that region",
         ),
         item(
             "Double-click",
-            "Result/data cell opens row detail; backup job opens edit form",
+            "Editor text selects a word (triple-click selects the line); result/data cell opens detail/edit; backup job edits; history row loads",
         ),
-        item("Wheel", "Scrolls lists, grids, dialogs and the AI response"),
-        item("Drag editor", "Select text; click to place cursor"),
+        item(
+            "Wheel",
+            "Scrolls lists, grids, the SQL editor (next key snaps back to the cursor), dialogs and the AI response",
+        ),
+        item(
+            "Drag editor",
+            "Select text; Shift-click extends the selection; clicking the gutter moves the cursor to that line",
+        ),
+        note(
+            "Clicking anywhere outside an inline cell editor or an unapplied filter draft cancels it in the same click and performs the new action.",
+        ),
         note(
             "Copying uses OSC 52 (terminal clipboard). If your terminal or tmux blocks OSC 52, hold Shift while dragging to use native terminal selection.",
         ),
@@ -1153,7 +1162,7 @@ fn help_lines() -> Vec<Line<'static>> {
             "Connection passwords are stored only inside the encrypted payload. They are masked in forms and never sent to AI tools. Lock the vault from the header chip, Ctrl+P, or quit.",
         ),
         note(
-            "No database query is ever generated implicitly: edits happen only when you run SQL. The data browser is read-only.",
+            "No database statement is ever executed implicitly: inline cell edits are saved only when you confirm them, and everything else happens when you run SQL.",
         ),
     ]
 }

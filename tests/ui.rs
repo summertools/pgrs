@@ -2272,3 +2272,417 @@ async fn overlay_status_context_editor_selection_and_error_guidance_adapt() {
     assert!(text.contains("Press F2 and choose Fix"), "{text}");
     app.data.settings.ai.enabled = false;
 }
+
+// ---------------------------------------------------------------------------
+// Mouse focus transitions, editor multi-click, free wheel scrolling and draft
+// cancellation across regions
+// ---------------------------------------------------------------------------
+
+fn mouse_event(kind: MouseEventKind, x: u16, y: u16) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column: x,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+fn scroll_at(app: &mut App, x: u16, y: u16, down: bool) {
+    app.handle_mouse(mouse_event(
+        if down {
+            MouseEventKind::ScrollDown
+        } else {
+            MouseEventKind::ScrollUp
+        },
+        x,
+        y,
+    ));
+}
+
+#[tokio::test]
+async fn mouse_background_clicks_focus_regions_and_sidebar_tabs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, mut rx, _conn) = test_app(dir.path()).await;
+
+    // Gutter click places the cursor at the start of that line and focuses the editor.
+    app.editor
+        .replace_all("SELECT 1;\nSELECT 2;\nSELECT 3;\nSELECT 4;");
+    app.focus = Focus::Sidebar;
+    let _ = render(&mut app, 100, 30);
+    let gutter = app.layout.editor_gutter.expect("editor gutter rect");
+    click_at(&mut app, gutter.x + 1, gutter.y + 2, MouseButton::Left);
+    assert_eq!(app.focus, Focus::Editor);
+    assert_eq!((app.editor.row, app.editor.col), (2, 0));
+
+    // Clicking the editor panel border/title focuses the editor but keeps the cursor.
+    let panel = app.layout.editor_panel.expect("editor panel rect");
+    app.focus = Focus::Sidebar;
+    let _ = render(&mut app, 100, 30);
+    click_at(&mut app, panel.x + 3, panel.y, MouseButton::Left);
+    assert_eq!(app.focus, Focus::Editor);
+    assert_eq!((app.editor.row, app.editor.col), (2, 0));
+
+    // Clicking empty space in the results panel focuses the result grid.
+    app.outcome = Some(QueryOutcome {
+        results: vec![pgrs::db::QueryResult {
+            columns: vec!["id".into()],
+            rows: vec![vec![Cell::number("1")]],
+            rows_affected: None,
+            truncated: false,
+            statement_preview: "SELECT 1".into(),
+        }],
+        error: None,
+        elapsed_ms: 1,
+    });
+    app.result_cursors = vec![GridCursor::default()];
+    app.focus = Focus::Editor;
+    let _ = render(&mut app, 100, 30);
+    let results = app.layout.results.expect("results rect");
+    click_at(
+        &mut app,
+        results.x + results.width / 2,
+        results.bottom() - 2,
+        MouseButton::Left,
+    );
+    assert_eq!(app.focus, Focus::Results);
+
+    // Data workspace: blank grid area focuses DataGrid; Objects tab focuses
+    // the sidebar so arrow keys navigate immediately.
+    let users = app
+        .schema
+        .as_ref()
+        .unwrap()
+        .tables
+        .iter()
+        .find(|t| t.name == "users")
+        .cloned()
+        .unwrap();
+    app.open_table(users);
+    wait_table_event(&mut app, &mut rx).await;
+    app.focus = Focus::Editor;
+    let _ = render(&mut app, 100, 30);
+    let grid = app.layout.data_grid.expect("data grid rect");
+    click_at(&mut app, grid.x + 5, grid.bottom() - 1, MouseButton::Left);
+    assert_eq!(app.focus, Focus::DataGrid);
+
+    let _ = render(&mut app, 100, 30);
+    click_hit(&mut app, |h| {
+        matches!(h, Hit::SidebarTab(pgrs::app::SidebarTab::Objects))
+    });
+    assert_eq!(app.focus, Focus::Sidebar);
+    assert_eq!(app.sidebar_section, pgrs::app::SidebarSection::Lower);
+    let before = app.sidebar_obj_sel;
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    assert!(
+        app.sidebar_obj_sel > before,
+        "sidebar selection follows keys right after the click"
+    );
+
+    // Sidebar header/blank area focuses the Connections section.
+    let _ = render(&mut app, 100, 30);
+    let sidebar = app.layout.sidebar;
+    click_at(&mut app, sidebar.x + 2, sidebar.y, MouseButton::Left);
+    assert_eq!(app.focus, Focus::Sidebar);
+    assert_eq!(app.sidebar_section, pgrs::app::SidebarSection::Connections);
+
+    // Clicking a connection row keeps the sidebar focused so 'e' opens its form.
+    let _ = render(&mut app, 100, 30);
+    click_hit(&mut app, |h| matches!(h, Hit::Connection(_)));
+    assert_eq!(app.focus, Focus::Sidebar);
+    assert_eq!(app.sidebar_section, pgrs::app::SidebarSection::Connections);
+    app.handle_key(key(KeyCode::Char('e'), KeyModifiers::NONE));
+    assert!(matches!(app.overlay, Some(Overlay::ConnectionForm(_))));
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+
+    // Backups: blank details area focuses the workspace; the wheel scrolls
+    // the job list (the jobs_list rect is actually populated now).
+    let mut job2 = app.data.backup_jobs[0].clone();
+    job2.id = "job-2".into();
+    job2.name = "Second job".into();
+    app.data.backup_jobs.push(job2);
+    app.switch_nav(NavTab::Backups);
+    app.focus = Focus::Editor;
+    let _ = render(&mut app, 100, 30);
+    let panel = app.layout.jobs_panel.expect("backups panel rect");
+    click_at(&mut app, panel.x + 5, panel.bottom() - 3, MouseButton::Left);
+    assert_eq!(app.focus, Focus::Backups);
+    let jobs = app.layout.jobs_list.expect("jobs list rect");
+    assert_eq!(app.jobs_sel, 0);
+    scroll_at(&mut app, jobs.x + 3, jobs.y + 1, true);
+    assert_eq!(app.jobs_sel, 1);
+    let _ = render(&mut app, 100, 30);
+    scroll_at(&mut app, jobs.x + 3, jobs.y, false);
+    assert_eq!(app.jobs_sel, 0);
+}
+
+#[tokio::test]
+async fn mouse_editor_double_triple_click_drag_and_shift_click() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _rx, _conn) = test_app(dir.path()).await;
+    app.editor.replace_all("SELECT name FROM users;");
+    app.focus = Focus::Editor;
+    let _ = render(&mut app, 100, 30);
+    let rect = app.layout.editor_text.expect("editor text rect");
+    let word_x = rect.x + 8; // inside "name"
+    let y = rect.y;
+
+    // Single click places a caret; double-click selects the word; triple-click selects the line.
+    click_at(&mut app, word_x, y, MouseButton::Left);
+    assert!(app.editor.selection_text().is_none());
+    click_at(&mut app, word_x, y, MouseButton::Left);
+    assert_eq!(app.editor.selection_text().as_deref(), Some("name"));
+    click_at(&mut app, word_x, y, MouseButton::Left);
+    assert_eq!(
+        app.editor.selection_text().as_deref(),
+        Some("SELECT name FROM users;")
+    );
+    // Typing replaces the triple-clicked line; the key press also ends the click streak.
+    type_text(&mut app, "x");
+    assert_eq!(app.editor.text(), "x");
+
+    // Drag selection from the start of "name" to its end.
+    app.editor.replace_all("SELECT name FROM users;");
+    let _ = render(&mut app, 100, 30);
+    let rect = app.layout.editor_text.unwrap();
+    app.handle_mouse(mouse_event(
+        MouseEventKind::Down(MouseButton::Left),
+        rect.x + 7,
+        rect.y,
+    ));
+    app.handle_mouse(mouse_event(
+        MouseEventKind::Drag(MouseButton::Left),
+        rect.x + 11,
+        rect.y,
+    ));
+    assert_eq!(app.editor.selection_text().as_deref(), Some("name"));
+    app.handle_mouse(mouse_event(
+        MouseEventKind::Up(MouseButton::Left),
+        rect.x + 11,
+        rect.y,
+    ));
+
+    // Shift+click extends from the caret back to the clicked position.
+    app.handle_key(key(KeyCode::Right, KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Left, KeyModifiers::NONE));
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: rect.x + 7,
+        row: rect.y,
+        modifiers: KeyModifiers::SHIFT,
+    });
+    app.handle_mouse(mouse_event(
+        MouseEventKind::Up(MouseButton::Left),
+        rect.x + 7,
+        rect.y,
+    ));
+    assert_eq!(app.editor.selection_text().as_deref(), Some("name"));
+
+    // Double-click on a whitespace/punctuation position still keeps a valid caret selection.
+    click_at(&mut app, rect.x, rect.y, MouseButton::Left);
+    assert_eq!(app.focus, Focus::Editor);
+}
+
+#[tokio::test]
+async fn mouse_edit_draft_cancels_on_any_outside_click_and_bar_left_focuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("app.db");
+    let (mut app, mut rx, _conn) = test_app(dir.path()).await;
+    let tab_idx = open_users(&mut app, &mut rx).await;
+    let _ = render(&mut app, 100, 30);
+    let name_col = app.data_tabs[tab_idx]
+        .columns
+        .iter()
+        .position(|c| c == "name")
+        .unwrap();
+
+    // Double-click a cell to start an inline edit.
+    let cell = find_rect(
+        &app,
+        |h| matches!(h, Hit::DataCell { row: 0, col } if *col == name_col),
+    )
+    .unwrap();
+    click_at(&mut app, cell.x + 2, cell.y, MouseButton::Left);
+    click_at(&mut app, cell.x + 2, cell.y, MouseButton::Left);
+    assert_eq!(app.focus, Focus::DataEdit);
+    assert!(app.cell_edit.is_some());
+
+    // The label / gap on the left side of the edit bar keeps focus on the draft.
+    let _ = render(&mut app, 100, 30);
+    let focus_zone = find_rect(&app, |h| matches!(h, Hit::CellEditFocus)).unwrap();
+    click_at(&mut app, focus_zone.x + 1, focus_zone.y, MouseButton::Left);
+    assert_eq!(app.focus, Focus::DataEdit);
+    assert!(app.cell_edit.is_some());
+    app.handle_key(key(KeyCode::Char('!'), KeyModifiers::NONE));
+    assert_eq!(app.cell_edit.as_ref().unwrap().input.value, "Ada Lovelace!");
+
+    // Clicking the blank grid area below the rows cancels the draft without writing.
+    let grid = app.layout.data_grid.unwrap();
+    click_at(&mut app, grid.x + 5, grid.bottom() - 1, MouseButton::Left);
+    assert_eq!(app.focus, Focus::DataGrid);
+    assert!(app.cell_edit.is_none());
+    assert_eq!(app.pending_cell_updates, 0);
+    assert_eq!(
+        db_text(&db_path, "SELECT name FROM users WHERE id = 1").as_deref(),
+        Some("Ada Lovelace")
+    );
+
+    // Starting another edit and clicking the sidebar header cancels it and
+    // focuses the sidebar in a single click.
+    {
+        let tab = &mut app.data_tabs[tab_idx];
+        tab.cursor.row = 0;
+        tab.cursor.col = name_col;
+    }
+    app.focus = Focus::DataGrid;
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.focus, Focus::DataEdit);
+    let _ = render(&mut app, 100, 30);
+    let sidebar = app.layout.sidebar;
+    click_at(&mut app, sidebar.x + 2, sidebar.y, MouseButton::Left);
+    assert!(app.cell_edit.is_none());
+    assert_eq!(app.focus, Focus::Sidebar);
+    assert_eq!(app.sidebar_section, pgrs::app::SidebarSection::Connections);
+    assert_eq!(app.pending_cell_updates, 0);
+    assert_eq!(
+        db_text(&db_path, "SELECT name FROM users WHERE id = 1").as_deref(),
+        Some("Ada Lovelace")
+    );
+}
+
+#[tokio::test]
+async fn mouse_wheel_scrolls_editor_freely_and_keys_snap_back_to_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _rx, _conn) = test_app(dir.path()).await;
+    let sql = (1..=40)
+        .map(|i| format!("SELECT {i};"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.editor.replace_all(&sql);
+    app.focus = Focus::Editor;
+    let _ = render(&mut app, 100, 30);
+    let rect = app.layout.editor_text.expect("editor text rect");
+    let (x, y) = (rect.x + 2, rect.y + 1);
+    assert_eq!(app.editor.scroll_row, 0);
+
+    scroll_at(&mut app, x, y, true);
+    let _ = render(&mut app, 100, 30);
+    let scrolled = app.editor.scroll_row;
+    assert!(scrolled > 0, "wheel over the editor should scroll its view");
+    assert_eq!(app.editor.row, 0, "wheel must not move the cursor");
+    let _ = render(&mut app, 100, 30);
+    assert_eq!(
+        app.editor.scroll_row, scrolled,
+        "free scroll survives redraws"
+    );
+
+    // Any key snaps the viewport back so the cursor is visible again.
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    let _ = render(&mut app, 100, 30);
+    assert_eq!(app.editor.row, 1);
+    assert!(
+        app.editor.scroll_row <= 1,
+        "cursor snaps into view: {}",
+        app.editor.scroll_row
+    );
+
+    // Wheel scrolling up clamps at the top without moving the cursor.
+    scroll_at(&mut app, x, y, false);
+    assert_eq!(app.editor.scroll_row, 0);
+    assert_eq!(app.editor.row, 1);
+}
+
+#[tokio::test]
+async fn right_click_sidebar_rows_focus_them_for_keyboard_follow_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _rx, _conn) = test_app(dir.path()).await;
+    let _ = render(&mut app, 100, 30);
+    click_hit(&mut app, |h| {
+        matches!(h, Hit::SidebarTab(pgrs::app::SidebarTab::Saved))
+    });
+    assert_eq!(app.focus, Focus::Sidebar);
+    let _ = render(&mut app, 100, 30);
+    let snip = find_rect(&app, |h| matches!(h, Hit::Snippet(_))).unwrap();
+    click_at(&mut app, snip.x + 4, snip.y, MouseButton::Right);
+    assert!(matches!(app.overlay, Some(Overlay::Context(_))));
+    assert_eq!(app.focus, Focus::Sidebar);
+    assert_eq!(app.sidebar_section, pgrs::app::SidebarSection::Lower);
+    assert_eq!(app.sidebar_tab, pgrs::app::SidebarTab::Saved);
+    // Closing the menu leaves the sidebar focused; Enter loads the snippet immediately.
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.overlay.is_none());
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.focus, Focus::Editor);
+    assert_eq!(
+        app.editor.text(),
+        "SELECT id, name FROM users WHERE active = 1;"
+    );
+}
+
+#[tokio::test]
+async fn ai_overlay_drawer_shields_underlying_clicks_and_border_focuses_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _rx, _conn) = test_app(dir.path()).await;
+    app.data.settings.ai.enabled = true;
+    app.ai.tools = app.detect_ai_tools();
+    app.ai.open = true;
+    let rows: Vec<Vec<Cell>> = (0..12)
+        .map(|r| {
+            vec![
+                Cell::number(r.to_string()),
+                Cell::text(format!("row-{r}-name")),
+                Cell::text(format!("row-{r}@example.com")),
+                Cell::text("more text here"),
+                Cell::text("and more"),
+                Cell::text("tail"),
+            ]
+        })
+        .collect();
+    app.outcome = Some(QueryOutcome {
+        results: vec![pgrs::db::QueryResult {
+            columns: vec![
+                "id".into(),
+                "name".into(),
+                "email".into(),
+                "note".into(),
+                "extra".into(),
+                "tail".into(),
+            ],
+            rows,
+            rows_affected: None,
+            truncated: false,
+            statement_preview: "SELECT * FROM people".into(),
+        }],
+        error: None,
+        elapsed_ms: 2,
+    });
+    app.result_cursors = vec![GridCursor::default()];
+    app.focus = Focus::Results;
+    let _ = render(&mut app, 100, 30);
+    let ai = app.layout.ai.expect("drawer is an overlay at 100 columns");
+    // Find a result cell that is covered by the drawer and would move the
+    // cursor if it were clickable through the drawer.
+    let covered = app
+        .hits
+        .iter()
+        .find(|z| {
+            matches!(z.hit, Hit::ResultCell { row, .. } if row >= 4)
+                && z.rect.x >= ai.x
+                && z.rect.x < ai.right()
+        })
+        .expect("a result cell lies under the AI drawer");
+    let (cx, cy) = (covered.rect.x, covered.rect.y);
+    click_at(&mut app, cx, cy, MouseButton::Left);
+    assert_eq!(app.focus, Focus::AiPrompt);
+    assert_eq!(
+        app.result_cursors[0].row, 0,
+        "underlying cell must not be selected"
+    );
+
+    // The drawer border is part of the drawer and focuses the prompt too.
+    app.focus = Focus::Results;
+    let _ = render(&mut app, 100, 30);
+    let ai = app.layout.ai.unwrap();
+    click_at(&mut app, ai.x, ai.y + 3, MouseButton::Left);
+    assert_eq!(app.focus, Focus::AiPrompt);
+    assert_eq!(app.result_cursors[0].row, 0);
+}

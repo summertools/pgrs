@@ -275,10 +275,15 @@ pub struct LayoutInfo {
     pub status: Rect,
     pub sidebar_conn: Option<Rect>,
     pub sidebar_lower: Option<Rect>,
+    pub query_toolbar: Option<Rect>,
+    pub editor_panel: Option<Rect>,
+    pub editor_gutter: Option<Rect>,
     pub editor_text: Option<Rect>,
     pub results: Option<Rect>,
+    pub data_panel: Option<Rect>,
     pub data_grid: Option<Rect>,
     pub jobs_list: Option<Rect>,
+    pub jobs_panel: Option<Rect>,
     pub ai: Option<Rect>,
     pub ai_output: Option<Rect>,
     pub modal: Option<Rect>,
@@ -487,6 +492,8 @@ pub struct App {
     pub no_mouse: bool,
     pub mouse_pos: Option<(u16, u16)>,
     pub last_click: Option<(Instant, Hit)>,
+    /// Multi-click tracking for the SQL editor: (time, row, visual column, streak 1–3).
+    pub last_editor_click: Option<(Instant, usize, usize, u8)>,
     pub dragging: DragKind,
 }
 
@@ -559,6 +566,7 @@ impl App {
             no_mouse,
             mouse_pos: None,
             last_click: None,
+            last_editor_click: None,
             dragging: DragKind::None,
         }
     }
@@ -761,6 +769,7 @@ impl App {
         self.toast = None;
         self.pending_clipboard = None;
         self.last_click = None;
+        self.last_editor_click = None;
         self.dragging = DragKind::None;
         self.nav = NavTab::Query;
         self.focus = Focus::Editor;
@@ -795,6 +804,8 @@ impl App {
         self.sidebar_obj_scroll = 0;
         self.cell_edit = None;
         self.pending_connection_form = None;
+        self.last_click = None;
+        self.last_editor_click = None;
         self.dragging = DragKind::None;
     }
 
@@ -1485,6 +1496,9 @@ impl App {
             self.cancel_filter_edit();
         }
         self.nav = tab;
+        if tab == NavTab::Query {
+            self.editor.snap_to_cursor();
+        }
         self.focus = match tab {
             NavTab::Query => Focus::Editor,
             NavTab::Data => Focus::DataGrid,
@@ -1519,6 +1533,9 @@ impl App {
     }
 
     fn leave_sidebar(&mut self) {
+        if self.nav == NavTab::Query {
+            self.editor.snap_to_cursor();
+        }
         self.focus = match self.nav {
             NavTab::Query => Focus::Editor,
             NavTab::Data => Focus::DataGrid,
@@ -3395,6 +3412,7 @@ impl App {
             Command::RunQuery => {
                 self.nav = NavTab::Query;
                 if self.focus != Focus::AiPrompt {
+                    self.editor.snap_to_cursor();
                     self.focus = Focus::Editor;
                 }
                 self.run_query();
@@ -3811,6 +3829,8 @@ impl App {
         if self.nav != NavTab::Query {
             self.nav = NavTab::Query;
         }
+        // Any key press ends a multi-click (double/triple) streak.
+        self.last_editor_click = None;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if key.code == KeyCode::Enter && ctrl {
             self.run_query();
@@ -3822,6 +3842,7 @@ impl App {
         }
         if key.code == KeyCode::Esc {
             if self.outcome.is_some() {
+                self.editor.snap_to_cursor();
                 self.focus = Focus::Results;
             }
             return;
@@ -4017,6 +4038,7 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         if key.code == KeyCode::Esc {
+            self.editor.snap_to_cursor();
             self.focus = Focus::Editor;
             return;
         }
@@ -4179,6 +4201,7 @@ impl App {
             KeyCode::Esc => {
                 // Leave table browser and return to the SQL editor.
                 self.nav = NavTab::Query;
+                self.editor.snap_to_cursor();
                 self.focus = Focus::Editor;
             }
             KeyCode::Left | KeyCode::Char('h') if !alt && cols > 0 => {
@@ -5055,6 +5078,8 @@ impl App {
 
     fn on_left_click(&mut self, x: u16, y: u16, modifiers: KeyModifiers) {
         if self.locked.is_some() {
+            self.last_click = None;
+            self.last_editor_click = None;
             match self.hit_at(x, y) {
                 Some(Hit::LockField(i)) => {
                     if let Some(locked) = self.locked.as_mut() {
@@ -5075,6 +5100,7 @@ impl App {
             return;
         }
         if self.overlay.is_some() {
+            self.last_editor_click = None;
             let inside = self.layout.modal.is_some_and(|r| in_rect(r, x, y));
             if !inside {
                 let transient = matches!(
@@ -5113,7 +5139,22 @@ impl App {
         if !self.is_unlocked() {
             return;
         }
-        if let Some(hit) = self.hit_at(x, y) {
+        let hit = self.hit_at(x, y);
+        // Leaving an inline editor or an unapplied filter draft cancels it in
+        // the very same click that activates the new target, so clicks always
+        // do what they point at (never swallowed by a stale draft).
+        let edit_bar_hit = matches!(
+            hit,
+            Some(Hit::CellEditSave | Hit::CellEditCancel | Hit::CellEditNull | Hit::CellEditFocus)
+        );
+        if self.focus == Focus::DataEdit && !edit_bar_hit {
+            self.cancel_cell_edit();
+        }
+        if self.focus == Focus::DataFilter && !matches!(hit, Some(Hit::DataFilterField)) {
+            self.cancel_filter_edit();
+        }
+        if let Some(hit) = hit {
+            self.last_editor_click = None;
             let now = Instant::now();
             let doubleable = matches!(
                 hit,
@@ -5136,23 +5177,125 @@ impl App {
             return;
         }
         self.last_click = None;
-        // Click inside the SQL text area starts a selection / places the cursor.
-        if self.nav == NavTab::Query
-            && let Some(rect) = self.layout.editor_text
-            && in_rect(rect, x, y)
-        {
-            let rel_row = (y - rect.y) as usize;
-            let rel_x = (x - rect.x) as usize;
-            let row = self.editor.scroll_row + rel_row;
-            if row < self.editor.lines.len() {
-                self.focus = Focus::Editor;
-                if modifiers.contains(KeyModifiers::SHIFT) {
-                    self.editor.set_cursor_from_mouse(row, rel_x, true);
-                } else {
-                    self.editor.begin_mouse_selection(row, rel_x);
-                }
-                self.dragging = DragKind::Editor;
+        // Background click: focus whichever workspace region owns the point
+        // without disturbing any selection.
+        self.focus_from_background_click(x, y, modifiers);
+    }
+
+    /// Route a click that did not land on an explicit hit zone to the region
+    /// under the pointer: editor text/gutter/panel, results, data grid,
+    /// backups, sidebar sections or the AI drawer.
+    fn focus_from_background_click(&mut self, x: u16, y: u16, modifiers: KeyModifiers) {
+        // The AI drawer may overlay the workspace on narrow terminals, so it
+        // must win over the panels underneath before their fallbacks run.
+        if self.ai.open && self.layout.ai.is_some_and(|r| in_rect(r, x, y)) {
+            self.last_editor_click = None;
+            self.focus = Focus::AiPrompt;
+            return;
+        }
+        if self.nav == NavTab::Query {
+            if let Some(rect) = self.layout.editor_text
+                && in_rect(rect, x, y)
+            {
+                self.click_editor_text(x, y, modifiers);
+                return;
             }
+            if let Some(rect) = self.layout.editor_gutter
+                && in_rect(rect, x, y)
+            {
+                self.last_editor_click = None;
+                self.focus = Focus::Editor;
+                let rel_row = (y - rect.y) as usize;
+                let row = self.editor.scroll_row + rel_row;
+                if row < self.editor.lines.len() {
+                    self.editor.set_cursor_from_mouse(row, 0, false);
+                }
+                return;
+            }
+            if self.layout.editor_panel.is_some_and(|r| in_rect(r, x, y))
+                || self.layout.query_toolbar.is_some_and(|r| in_rect(r, x, y))
+            {
+                self.last_editor_click = None;
+                self.editor.snap_to_cursor();
+                self.focus = Focus::Editor;
+                return;
+            }
+            if self.layout.results.is_some_and(|r| in_rect(r, x, y)) {
+                self.last_editor_click = None;
+                self.focus = if self.outcome.is_some() {
+                    Focus::Results
+                } else {
+                    Focus::Editor
+                };
+                return;
+            }
+        }
+        if self.nav == NavTab::Data && self.layout.data_panel.is_some_and(|r| in_rect(r, x, y)) {
+            self.last_editor_click = None;
+            if !self.data_tabs.is_empty() {
+                self.focus = Focus::DataGrid;
+            }
+            return;
+        }
+        if self.nav == NavTab::Backups && self.layout.jobs_panel.is_some_and(|r| in_rect(r, x, y)) {
+            self.last_editor_click = None;
+            self.focus = Focus::Backups;
+            return;
+        }
+        if in_rect(self.layout.sidebar, x, y) {
+            self.last_editor_click = None;
+            let lower = self.layout.sidebar_lower.is_some_and(|r| in_rect(r, x, y));
+            if self.focus != Focus::Sidebar {
+                self.sync_sidebar_selections();
+            }
+            self.focus = Focus::Sidebar;
+            self.sidebar_section = if lower {
+                SidebarSection::Lower
+            } else {
+                SidebarSection::Connections
+            };
+            return;
+        }
+        self.last_editor_click = None;
+    }
+
+    /// Editor text clicks: single click places the cursor, double-click selects
+    /// the word, triple-click selects the line; Shift extends the selection.
+    fn click_editor_text(&mut self, x: u16, y: u16, modifiers: KeyModifiers) {
+        let Some(rect) = self.layout.editor_text else {
+            return;
+        };
+        let rel_row = (y - rect.y) as usize;
+        let rel_x = (x - rect.x) as usize;
+        let row = self.editor.scroll_row + rel_row;
+        if row >= self.editor.lines.len() {
+            self.last_editor_click = None;
+            self.focus = Focus::Editor;
+            return;
+        }
+        self.focus = Focus::Editor;
+        self.dragging = DragKind::Editor;
+        if modifiers.contains(KeyModifiers::SHIFT) {
+            self.last_editor_click = None;
+            self.editor.set_cursor_from_mouse(row, rel_x, true);
+            return;
+        }
+        let now = Instant::now();
+        let streak = match self.last_editor_click {
+            Some((t, r, c, n))
+                if r == row
+                    && c == rel_x
+                    && now.duration_since(t) <= Duration::from_millis(400) =>
+            {
+                n.saturating_add(1).min(3)
+            }
+            _ => 1,
+        };
+        self.last_editor_click = Some((now, row, rel_x, streak));
+        match streak {
+            2 => self.editor.select_word_at(row, rel_x),
+            3 => self.editor.select_line_at(row),
+            _ => self.editor.begin_mouse_selection(row, rel_x),
         }
     }
 
@@ -5175,6 +5318,7 @@ impl App {
         let rel_row = (cy - rect.y) as usize;
         let rel_x = (cx - rect.x) as usize;
         let row = (self.editor.scroll_row + rel_row).min(self.editor.lines.len().saturating_sub(1));
+        self.last_editor_click = None;
         self.focus = Focus::Editor;
         self.editor.set_cursor_from_mouse(row, rel_x, true);
     }
@@ -5197,6 +5341,9 @@ impl App {
         if self.focus == Focus::DataEdit {
             self.cancel_cell_edit();
         }
+        if self.focus == Focus::DataFilter {
+            self.cancel_filter_edit();
+        }
         let Some(hit) = self.hit_at(x, y) else {
             return;
         };
@@ -5205,6 +5352,7 @@ impl App {
                 if let Some(pos) = self.data.connections.iter().position(|c| c.id == id) {
                     self.sidebar_conn_sel = pos;
                     self.sidebar_section = SidebarSection::Connections;
+                    self.focus = Focus::Sidebar;
                 }
                 let is_active = self.active_conn.as_deref() == Some(id.as_str());
                 let items =
@@ -5215,6 +5363,8 @@ impl App {
                 if let Some(pos) = self.data.snippets.iter().position(|s| s.id == id) {
                     self.sidebar_saved_sel = pos;
                     self.sidebar_tab = SidebarTab::Saved;
+                    self.sidebar_section = SidebarSection::Lower;
+                    self.focus = Focus::Sidebar;
                 }
                 let items = vec![
                     ContextItem::new("Open snippet", "↵", Command::OpenSnippet(id.clone())),
@@ -5223,6 +5373,14 @@ impl App {
                 self.overlay = Some(Overlay::Context(ContextMenu::new(x, y, items)));
             }
             Hit::Table(key) => {
+                if let Some(schema) = self.schema.as_ref()
+                    && let Some(pos) = schema.tables.iter().position(|t| t.key() == key)
+                {
+                    self.sidebar_obj_sel = pos;
+                    self.sidebar_tab = SidebarTab::Objects;
+                    self.sidebar_section = SidebarSection::Lower;
+                    self.focus = Focus::Sidebar;
+                }
                 let items = vec![ContextItem::new(
                     "Browse rows",
                     "↵",
@@ -5307,9 +5465,18 @@ impl App {
             self.scroll_ai_output(dir as i64 * 3);
             return;
         }
-        if self.nav == NavTab::Query && self.layout.results.is_some_and(|r| in_rect(r, x, y)) {
-            self.scroll_results(dir as i64 * 3);
-            return;
+        if self.nav == NavTab::Query {
+            let over_editor = self.layout.editor_text.is_some_and(|r| in_rect(r, x, y))
+                || self.layout.editor_gutter.is_some_and(|r| in_rect(r, x, y));
+            if over_editor {
+                self.editor
+                    .scroll_view(dir as i64 * 3, self.editor.page_rows);
+                return;
+            }
+            if self.layout.results.is_some_and(|r| in_rect(r, x, y)) {
+                self.scroll_results(dir as i64 * 3);
+                return;
+            }
         }
         if self.nav == NavTab::Data && self.layout.data_grid.is_some_and(|r| in_rect(r, x, y)) {
             self.scroll_data(dir as i64 * 3);
@@ -5425,16 +5592,28 @@ impl App {
             Hit::HeaderVault => self.open_vault_menu(x, y),
             Hit::HeaderAi => self.toggle_ai(),
             Hit::Connection(id) => {
+                if self.focus != Focus::Sidebar {
+                    self.sync_sidebar_selections();
+                }
                 if let Some(pos) = self.data.connections.iter().position(|c| c.id == id) {
                     self.sidebar_conn_sel = pos;
-                    self.sidebar_section = SidebarSection::Connections;
                 }
+                self.sidebar_section = SidebarSection::Connections;
+                // Keep the sidebar focused after clicking a connection so
+                // e / d / x / ↑↓ work immediately.
+                self.focus = Focus::Sidebar;
                 self.connect_to(&id, false);
             }
             Hit::NewConnection => self.open_new_connection_form(DbKind::Sqlite),
             Hit::SidebarTab(tab) => {
+                if self.focus != Focus::Sidebar {
+                    self.sync_sidebar_selections();
+                }
                 self.sidebar_tab = tab;
                 self.sidebar_section = SidebarSection::Lower;
+                // Clicking a sidebar tab also focuses the sidebar so ↑↓/Enter
+                // navigate the list immediately.
+                self.focus = Focus::Sidebar;
             }
             Hit::Table(key) => {
                 if let Some(schema) = self.schema.as_ref()
@@ -5451,11 +5630,23 @@ impl App {
                 }
                 self.load_snippet(&id);
             }
-            Hit::RunQuery => self.run_query(),
-            Hit::SaveSnippet => self.open_save_snippet(),
+            Hit::RunQuery => {
+                self.editor.snap_to_cursor();
+                self.focus = Focus::Editor;
+                self.run_query();
+            }
+            Hit::SaveSnippet => {
+                self.editor.snap_to_cursor();
+                self.focus = Focus::Editor;
+                self.open_save_snippet();
+            }
             Hit::ToggleAi => self.toggle_ai(),
             Hit::ClearEditor => self.clear_editor(),
-            Hit::RefreshSchema => self.refresh_schema(),
+            Hit::RefreshSchema => {
+                self.editor.snap_to_cursor();
+                self.focus = Focus::Editor;
+                self.refresh_schema();
+            }
             Hit::ResultTab(i) => {
                 let len = self.outcome.as_ref().map(|o| o.results.len()).unwrap_or(0);
                 if i < len {
@@ -5489,15 +5680,27 @@ impl App {
                 }
             }
             Hit::DataTabClose(id) => self.close_data_tab_by_id(id),
-            Hit::DataPrevPage => self.goto_data_page(-1),
-            Hit::DataNextPage => self.goto_data_page(1),
-            Hit::DataRefresh => self.reload_active_data(),
+            Hit::DataPrevPage => {
+                self.focus = Focus::DataGrid;
+                self.goto_data_page(-1);
+            }
+            Hit::DataNextPage => {
+                self.focus = Focus::DataGrid;
+                self.goto_data_page(1);
+            }
+            Hit::DataRefresh => {
+                self.focus = Focus::DataGrid;
+                self.reload_active_data();
+            }
             Hit::DataFilterField => {
                 if !self.data_tabs.is_empty() {
                     self.focus = Focus::DataFilter;
                 }
             }
-            Hit::DataClearFilter => self.clear_data_filter(),
+            Hit::DataClearFilter => {
+                self.focus = Focus::DataGrid;
+                self.clear_data_filter();
+            }
             Hit::DataSort(col) => {
                 self.focus = Focus::DataGrid;
                 self.cycle_data_sort(col);
@@ -5523,15 +5726,26 @@ impl App {
                     }
                 }
             }
-            Hit::JobNew => self.open_new_backup_form(),
-            Hit::JobRun => self.run_selected_job(),
-            Hit::JobEdit => self.open_edit_selected_backup(),
+            Hit::JobNew => {
+                self.focus = Focus::Backups;
+                self.open_new_backup_form();
+            }
+            Hit::JobRun => {
+                self.focus = Focus::Backups;
+                self.run_selected_job();
+            }
+            Hit::JobEdit => {
+                self.focus = Focus::Backups;
+                self.open_edit_selected_backup();
+            }
             Hit::JobToggle => {
+                self.focus = Focus::Backups;
                 if let Some(id) = self.selected_job().map(|j| j.id.clone()) {
                     self.toggle_backup_job(&id);
                 }
             }
             Hit::JobDelete => {
+                self.focus = Focus::Backups;
                 if let Some(id) = self.selected_job().map(|j| j.id.clone()) {
                     self.confirm_delete_backup_job(&id);
                 }

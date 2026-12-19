@@ -22,11 +22,12 @@ pub fn draw_backups(
     app: &mut App,
     area: Rect,
     hits: &mut Vec<HitZone>,
-    _layout: &mut crate::app::LayoutInfo,
+    layout: &mut crate::app::LayoutInfo,
 ) {
     if area.width < 10 || area.height < 4 {
         return;
     }
+    layout.jobs_panel = Some(area);
     if app.data.backup_jobs.is_empty() {
         draw_empty(frame, app, area, hits);
         return;
@@ -51,7 +52,7 @@ pub fn draw_backups(
     ])
     .areas(rest);
     let _ = gap_area;
-    draw_jobs(frame, app, jobs_area, hits);
+    draw_jobs(frame, app, jobs_area, hits, layout);
     if details_h > 0 {
         draw_details(frame, app, details_area);
     }
@@ -245,7 +246,13 @@ fn draw_toolbar(frame: &mut Frame, app: &App, area: Rect, hits: &mut Vec<HitZone
     );
 }
 
-fn draw_jobs(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<HitZone>) {
+fn draw_jobs(
+    frame: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    hits: &mut Vec<HitZone>,
+    layout: &mut crate::app::LayoutInfo,
+) {
     if area.width < 10 || area.height < 3 {
         return;
     }
@@ -281,6 +288,7 @@ fn draw_jobs(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<HitZon
     if inner.width < 8 || inner.height == 0 {
         return;
     }
+    layout.jobs_list = Some(inner);
     let spin = spinner(app).to_string();
     frame.render_widget(
         Painter(|buf: &mut Buffer, rect: Rect| {

@@ -31,6 +31,13 @@ pub fn draw_ai(
         return;
     }
     layout.ai = Some(area);
+    // Whole drawer is a click target (including its border) that focuses the
+    // prompt; in overlay mode this also shields the workspace underneath.
+    // More specific controls are registered later and win hit-testing.
+    hits.push(HitZone {
+        rect: area,
+        hit: Hit::AiBlank,
+    });
     let focused = app.focus == Focus::AiPrompt;
     let active_kind = app.ai.selected_kind();
     let tool_name = active_kind.map(|k| k.name()).unwrap_or("no tool");
@@ -67,12 +74,6 @@ pub fn draw_ai(
         Painter(|buf: &mut Buffer, inner: Rect| {
             let prompt_focused = app.focus == Focus::AiPrompt;
             let mut y = inner.y;
-            // Whole drawer is a click target that focuses the prompt; more
-            // specific controls are registered later and win hit-testing.
-            hits.push(HitZone {
-                rect: inner,
-                hit: Hit::AiBlank,
-            });
 
             // --- Tool picker -------------------------------------------
             let tools = app.ai.tools.clone();

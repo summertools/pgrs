@@ -27,6 +27,7 @@ pub fn draw_data(
     if area.width < 10 || area.height < 3 {
         return;
     }
+    layout.data_panel = Some(area);
     if app.data_tabs.is_empty() {
         draw_data_empty(frame, app, area, layout);
         return;
@@ -397,8 +398,13 @@ fn draw_cell_edit_bar(
 
             // Right-aligned buttons: [NULL] [Cancel] [Save]  (6 + 1 + 8 + 1 + 6 = 22)
             let buttons_w: u16 = 22;
-            let buttons_x = end.saturating_sub(buttons_w);
-            if area.width >= buttons_w + 6 {
+            let show_buttons = area.width >= buttons_w + 6;
+            let buttons_x = if show_buttons {
+                end.saturating_sub(buttons_w)
+            } else {
+                end
+            };
+            if show_buttons {
                 if let Some(r) = pill(
                     buf,
                     buttons_x,
@@ -447,7 +453,7 @@ fn draw_cell_edit_bar(
                 }
             }
 
-            let left_end = buttons_x.saturating_sub(1);
+            let left_end = buttons_x.saturating_sub(u16::from(show_buttons));
             let left_w = left_end.saturating_sub(x);
             if left_w < 4 {
                 return;
@@ -508,8 +514,11 @@ fn draw_cell_edit_bar(
                     input_bg,
                 );
             }
+            // Clicking anywhere on the left side of the edit bar (label, input
+            // or empty space, including the gap before the buttons) focuses
+            // the draft; only the buttons keep their own targets.
             hits.push(HitZone {
-                rect: input_rect,
+                rect: Rect::new(x, y, buttons_x.saturating_sub(x).max(1), 1),
                 hit: Hit::CellEditFocus,
             });
         }),
